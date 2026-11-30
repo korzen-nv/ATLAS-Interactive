@@ -1,171 +1,88 @@
+"""Palette and class metadata for ATLAS mask visualization and UI.
+
+Index 0 remains the implicit empty/background channel used internally by the
+app. Named classes start at 1 and are the source of truth for the GUI class
+count.
+"""
+
+from __future__ import annotations
+
 import numpy as np
 
-### SurgeNetSeg Palette ###
 
 color_palette = {
-    # Abdomen IDs
-    1: (255, 255, 255),  # Tools/camera - White
-    2: (0, 0, 255),      # Vein (major) - Blue
-    3: (255, 0, 0),      # Artery (major) - Red
-    4: (255, 255, 0),    # Nerve (major) - Yellow
-    5: (0, 255, 0),      # Small intestine - Green
-    6: (0, 200, 100),    # Colon/rectum - Dark Green
-    7: (200, 150, 100),  # Abdominal wall - Beige
-    8: (250, 150, 100),  # Diaphragm - light Beige
-    9: (255, 200, 100),  # Omentum - Light Orange
-    10: (180, 0, 0),     # Aorta - Dark Red
-    11: (0, 0, 180),     # Vena cava - Dark Blue
-    12: (150, 100, 50),  # Liver - Brown
-    13: (0, 255, 255),   # Cystic duct - Cyan
-    14: (0, 200, 255),   # Gallbladder - Teal
-    15: (0, 100, 255),   # Hepatic vein - Light Blue
-    16: (255, 150, 50),  # Hepatic ligament - Orange
-    17: (255, 220, 200), # Cystic plate - Light Pink
-    18: (200, 100, 200), # Stomach - Light Purple
-    19: (144, 238, 144), # Ductus choledochus - Light Green
-    20: (247, 255, 0),   # Mesenterium
-    21: (255, 206, 27),  # Ductus hepaticus - Red
-    22: (200, 0, 200),   # Spleen - Purple
-    23: (255, 0, 150),   # Uterus - Pink
-    24: (255, 100, 200), # Ovary - Light Pink
-    25: (200, 100, 255), # Oviduct - Lavender
-
-    # RARP
-    26: (150, 0, 100),   # Prostate - Dark Purple
-    27: (255, 200, 255), # Urethra - Light Pink
-    28: (150, 100, 75),  # Ligated plexus - Brown
-    29: (200, 0, 150),   # Seminal vesicles - Magenta
-    30: (100, 100, 100), # Catheter - Gray
-    31: (255, 150, 255), # Bladder - Light Purple
-    32: (100, 200, 255), # Kidney - Light Blue
-
-    # Thorax IDs
-    33: (150, 200, 255), # Lung - Light Blue
-    34: (0, 150, 255),   # Airway (bronchus/trachea) - Sky Blue
-    35: (255, 100, 100), # Esophagus - Salmon
-    36: (200, 200, 255), # Pericardium - Pale Blue
-    37: (100, 100, 255), # V azygos - Blue
-    38: (0, 255, 150),   # Thoracic duct - Green Cyan
-    39: (255, 255, 100), # Nerves - Yellow
-
-    # Non-anatomical structures
-    40: (150, 150, 150),  # Ureter - Gray
-    41: (50, 50, 50),     # Non anatomical structures - Dark Gray
-    42: (0, 0, 0),        # Excluded frames - Black
-
-    # Additional structures
-    43: (173, 216, 230), # Mesocolon - Light Blue 2
-    44: (255, 140, 0),   # Adrenal Gland
-    45: (223, 3, 252), # Pancreas (252, 186, 3)
-    46: (0, 80, 100), # Duodenum
+    1: (200, 150, 100),   # Abdominal wall - Beige
+    2: (150, 100, 50),    # Liver - Brown
+    3: (255, 150, 50),    # Liver ligament - Orange
+    4: (0, 255, 0),       # GI Tract - Green
+    5: (255, 200, 100),   # Omentum - Light Orange
+    6: (180, 180, 0),     # Connective tissue - Olive Yellow
+    7: (255, 0, 0),       # Blood - Red
+    8: (255, 255, 255),   # Coagulated tissue - White
+    9: (255, 255, 0),     # Fat - Yellow
+    10: (120, 120, 80),   # Other tissue A - Olive Gray
+    11: (0, 200, 255),    # Gallbladder Fundus - Teal
+    12: (0, 150, 200),    # Gallbladder Body - Deep Teal
+    13: (0, 100, 255),    # Gallbladder Neck - Light Blue
+    14: (255, 105, 180),  # Gallbladder Resection Bed / Cystic plate - Light Pink
+    15: (0, 255, 255),    # Cystic duct - Cyan
+    16: (180, 0, 0),      # Cystic artery - Dark Red
+    17: (247, 255, 0),    # Fatty Tissue - Bright Yellow
+    18: (90, 90, 60),     # Other tissue B - Dark Olive
+    19: (60, 60, 40),     # Other tissue C - Deep Olive
+    20: (200, 0, 200),    # Other instrument - Purple
+    21: (0, 0, 255),      # Monopolar hook - Blue
+    22: (0, 0, 180),      # Grasper - Dark Blue
+    23: (0, 0, 100),      # Curved scissors - Navy
+    24: (0, 0, 50),       # Scissors CMR Blue Cover - Dark Navy
+    25: (80, 0, 160),     # Clipping tool - Indigo
+    26: (140, 0, 220),    # Clip - Violet
+    27: (160, 160, 160),  # Shaft - Gray
+    28: (255, 180, 255),  # Endobag - Light Magenta
+    29: (50, 50, 50),     # HUD Overlay - Dark Gray
+    30: (0, 0, 0),        # Background - Black
 }
+
 
 custom_names = {
-    1: "Tools/camera",
-    2: "Vein (major)",
-    3: "Artery (major)",
-    4: "Nerve (major)",
-    5: "Small intestine",
-    6: "Colon/rectum",
-    7: "Abdominal wall",
-    8: "Diaphragm",
-    9: "Omentum",
-    10: "Aorta",
-    11: "Vena cava",
-    12: "Liver",
-    13: "Cystic duct",
-    14: "Gallbladder",
-    15: "Hepatic vein",
-    16: "Hepatic ligament",
-    17: "Cystic plate",
-    18: "Stomach",
-    19: "Ductus choledochus",
-    20: "Mesenterium",
-    21: "Ductus hepaticus",
-    22: "Spleen",
-    23: "Uterus",
-    24: "Ovary",
-    25: "Oviduct",
-    26: "Prostate",
-    27: "Urethra",
-    28: "Ligated plexus",
-    29: "Seminal vesicles",
-    30: "Catheter",
-    31: "Bladder",
-    32: "Kidney",
-    33: "Lung",
-    34: "Airway (bronchus/trachea)",
-    35: "Esophagus",
-    36: "Pericardium",
-    37: "V azygos",
-    38: "Thoracic duct",
-    39: "Nerves",
-    40: "Ureter",
-    41: "Non anatomical structures",
-    42: "Excluded frames",
-    43: "Mesocolon",
-    44: "Adrenal Gland",
-    45: "Pancreas",
-    46: "Duodenum",
+    1: "Abdominal wall",
+    2: "Liver",
+    3: "Liver ligament",
+    4: "GI Tract",
+    5: "Omentum",
+    6: "Connective tissue",
+    7: "Blood",
+    8: "Coagulated tissue",
+    9: "Fat",
+    10: "Other tissue A",
+    11: "Gallbladder Fundus",
+    12: "Gallbladder Body",
+    13: "Gallbladder Neck",
+    14: "Gallbladder Resection Bed / Cystic plate",
+    15: "Cystic duct",
+    16: "Cystic artery",
+    17: "Fatty Tissue",
+    18: "Other tissue B",
+    19: "Other tissue C",
+    20: "Other instrument",
+    21: "Monopolar hook",
+    22: "Grasper",
+    23: "Curved scissors",
+    24: "Scissors CMR Blue Cover",
+    25: "Clipping tool",
+    26: "Clip",
+    27: "Shaft",
+    28: "Endobag",
+    29: "HUD Overlay",
+    30: "Background",
 }
 
 
-### CholecSeg + HeiSurf + Endoscapes Merged Palette ###
-color_palette = {
-    1: (150, 100, 50),   # Liver - Brown
-    2: (200, 150, 100),  # Abdominal wall - Beige
-    3: (0, 255, 0),      # GI Tract - Green
-    4: (255, 255, 0),    # Fat - Yellow
-    5: (180, 180, 0),    # Connective tissue - Yellow
-    6: (255, 0, 0),      # Blood - Red
-    7: (255, 255, 255),  # Coagulated tissue - White
-    8: (0, 200, 255),    # Gallbladder - Teal
-    9: (255, 105, 180),  # Gallbladder Resection Bed / Cystic plate - Light Pink 
-    10: (0, 255, 255),    # Cystic duct - Cyan
-    11: (180, 0, 0),     # Cystic artery - Dark Red
-    12: (0, 0, 255),    # Monopolar hook - Blue
-    13: (0, 0, 180),    # Grasper - Dark Blue
-    14: (0, 0, 100),    # Scissors - Darker Blue
-    15: (255, 150, 50),   # Liver ligament - Orange
-    16: (200, 0, 200),   # Other instrument - Purple
-    17: (50, 50, 50),    # Other structure - Dark Gray
-    18: (50, 50, 50),    # HUD Overlay - Dark Gray
-    19: (0, 0, 0),       # Background - Black
-}
+NUM_OBJECTS = max(custom_names, default=0)
+_PALETTE_SIZE = max(NUM_OBJECTS, max(color_palette, default=0)) + 1
 
-custom_names = {
-    1: "Liver",
-    2: "Abdominal wall",
-    3: "GI Tract",
-    4: "Fat",
-    5: "Connective tissue",
-    6: "Blood",
-    7: "Coagulated tissue",  
-    8: "Gallbladder",
-    9: "Gallbladder Resection Bed / Cystic plate",  #damaged tissue after resection
-    10: "Cystic duct",
-    11: "Cystic artery",
-    12: "Monopolar hook",
-    13: "Grasper",
-    14: "Curved scissors",
-    15: "Liver ligament",
-    16: "Other instrument / Clip",
-    17: "Other structure",
-    18: "HUD Overlay",
-    19: "Background",
-}
-
-# color_palette = {
-#     1: (255, 0, 0), # Class 1, red
-#     2: (0, 0, 255), # Class 2, blue
-#     3: (0, 255, 0), # Class 2, green
-# }
-
-# custom_names = {
-#     1: "Class 1",
-#     2: "Class 2",
-#     3: "Class 3",
-# }
-
-custom_palette_np = np.array([color_palette.get(i, (0, 0, 0)) for i in range(len(custom_names)+1)])
-custom_palette = custom_palette_np.astype(np.uint8).tobytes()
+custom_palette_np = np.array(
+    [color_palette.get(i, (0, 0, 0)) for i in range(_PALETTE_SIZE)],
+    dtype=np.uint8,
+)
+custom_palette = custom_palette_np.tobytes()

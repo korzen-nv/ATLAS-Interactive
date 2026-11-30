@@ -197,6 +197,21 @@ class InferenceCore:
         self.last_mem_ti = 0
         self.memory.clear_non_permanent_memory()
 
+    def clear_permanent_memory(self):
+        self.curr_ti = -1
+        self.last_mem_ti = 0
+        self.memory.clear_permanent_memory()
+
+    def clear_working_memory(self):
+        self.curr_ti = -1
+        self.last_mem_ti = 0
+        self.memory.clear_working_memory()
+
+    def clear_long_term_memory(self):
+        self.curr_ti = -1
+        self.last_mem_ti = 0
+        self.memory.clear_long_term_memory()
+
     def clear_sensory_memory(self):
         self.curr_ti = -1
         self.last_mem_ti = 0

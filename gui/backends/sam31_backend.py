@@ -181,6 +181,48 @@ class Sam31PropagationBackend:
                     f"(e.g. sam3.1_multiplex.pt) with 'backend: sam31'."
                 )
 
+            # Detect SAM3 Image model checkpoints: they have a
+            # geometry_encoder (for point/box prompts) which doesn't
+            # exist in the multiplex video model.  For these, we load the
+            # HF multiplex base first, then overlay the compatible vision
+            # backbone weights from the image checkpoint.
+            is_image_ckpt = any(
+                k.startswith("geometry_encoder.") for k in ckpt)
+            if is_image_ckpt:
+                log.info(
+                    "Detected SAM3 Image checkpoint '%s' — loading HF "
+                    "multiplex base and overlaying vision backbone.",
+                    ckpt_path,
+                )
+                from sam3.model_builder import download_ckpt_from_hf
+                hf_path = download_ckpt_from_hf(version="sam3.1")
+                hf_ckpt = torch.load(
+                    hf_path, map_location="cpu", weights_only=True)
+                if "model" in hf_ckpt and isinstance(hf_ckpt["model"], dict):
+                    hf_ckpt = hf_ckpt["model"]
+                # Remap HF keys (tracker.model.* → bare)
+                hf_tracker_prefix = "tracker.model."
+                hf_det_vis_prefix = "detector.backbone.vision_backbone."
+                base = {}
+                for k, v in hf_ckpt.items():
+                    if k.startswith(hf_tracker_prefix):
+                        base[k[len(hf_tracker_prefix):]] = v
+                    elif k.startswith(hf_det_vis_prefix):
+                        base["backbone.vision_backbone."
+                             + k[len(hf_det_vis_prefix):]] = v
+                # Overlay compatible backbone weights from image checkpoint
+                vis_prefix = "backbone.vision_backbone."
+                overlay_count = 0
+                for k, v in ckpt.items():
+                    if k.startswith(vis_prefix) and k in base:
+                        base[k] = v
+                        overlay_count += 1
+                log.info(
+                    "Overlaid %d vision backbone weights from image "
+                    "checkpoint onto multiplex base.", overlay_count,
+                )
+                ckpt = base
+
             # Remap predictor-style checkpoint keys.  The HF checkpoint is
             # structured for the full Sam3MultiplexTrackingWithInteractivity
             # model (tracker.model.* + detector.*).  We load the tracker
@@ -486,11 +528,11 @@ class Sam31PropagationBackend:
             prob[0] = 1.0
             return prob
 
-        # video_res_masks are logit scores — binarize at 0
+        # video_res_masks are logit scores — convert to soft probabilities
         mask_dict: Dict[int, torch.Tensor] = {}
         for i, oid in enumerate(obj_ids):
-            mask_dict[int(oid)] = (video_res_masks[i] > 0).squeeze(0).float()
-        return self._binary_dict_to_prob(mask_dict)
+            mask_dict[int(oid)] = torch.sigmoid(video_res_masks[i]).squeeze(0)
+        return self._soft_dict_to_prob(mask_dict)
 
     # -- Global memory injection -------------------------------------------------
 
@@ -614,6 +656,30 @@ class Sam31PropagationBackend:
             else torch.zeros(H, W, device=self._device)
         )
         prob[0] = 1.0 - fg_max
+        return prob
+
+    def _soft_dict_to_prob(
+        self, mask_dict: Dict[int, torch.Tensor],
+    ) -> torch.Tensor:
+        """Assemble per-object sigmoid probabilities into a normalized
+        (num_objects+1, H, W) distribution."""
+        if not mask_dict:
+            return torch.zeros(
+                self._num_objects + 1, 1, 1, device=self._device,
+            )
+
+        sample = next(iter(mask_dict.values()))
+        H, W = sample.shape[-2:]
+
+        prob = torch.zeros(self._num_objects + 1, H, W, device=self._device)
+        for obj_id, m in mask_dict.items():
+            if 1 <= obj_id <= self._num_objects:
+                prob[obj_id] = m.view(H, W).to(self._device)
+        # background = 1 - sum(foreground), clipped to [0,1]
+        prob[0] = (1.0 - prob[1:].sum(dim=0)).clamp(min=0.0)
+        # normalize so channels sum to 1
+        total = prob.sum(dim=0, keepdim=True).clamp(min=1e-7)
+        prob = prob / total
         return prob
 
 

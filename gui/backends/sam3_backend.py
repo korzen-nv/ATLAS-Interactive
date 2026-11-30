@@ -80,16 +80,75 @@ class Sam3PropagationBackend:
     def _build_model(checkpoint, bpe_path, device):
         from sam3.model_builder import build_sam3_video_model
 
-        # Allow null/empty checkpoint to trigger HuggingFace auto-download
         ckpt_path = checkpoint if checkpoint else None
         load_hf = ckpt_path is None
-        return build_sam3_video_model(
-            checkpoint_path=ckpt_path,
-            load_from_HF=load_hf,
+
+        # Build model without loading checkpoint — we handle loading
+        # ourselves to support SAM3 Image checkpoints (bare keys
+        # without detector.*/tracker.* prefix).
+        model = build_sam3_video_model(
+            checkpoint_path=None,
+            load_from_HF=False,
             bpe_path=bpe_path,
             strict_state_dict_loading=False,
             device=device,
         )
+
+        if load_hf:
+            from sam3.model_builder import download_ckpt_from_hf
+            ckpt_path = download_ckpt_from_hf(version="sam3")
+
+        if ckpt_path is not None:
+            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            if "model" in ckpt and isinstance(ckpt["model"], dict):
+                ckpt = ckpt["model"]
+
+            # Detect SAM3 Image model checkpoints: they have bare keys
+            # (backbone.*, geometry_encoder.*, transformer.*) instead
+            # of the video model's prefixed keys (detector.*, tracker.*).
+            has_detector = any(k.startswith("detector.") for k in ckpt)
+            has_tracker = any(k.startswith("tracker.") for k in ckpt)
+            has_bare_backbone = any(
+                k.startswith("backbone.vision_backbone.") for k in ckpt)
+            is_image_ckpt = (
+                has_bare_backbone and not has_detector and not has_tracker)
+
+            if is_image_ckpt:
+                log.info(
+                    "Detected SAM3 Image checkpoint '%s' — loading HF "
+                    "video base and overlaying detector weights.",
+                    ckpt_path,
+                )
+                from sam3.model_builder import download_ckpt_from_hf
+                hf_path = download_ckpt_from_hf(version="sam3")
+                hf_ckpt = torch.load(
+                    hf_path, map_location="cpu", weights_only=True)
+                if "model" in hf_ckpt and isinstance(hf_ckpt["model"], dict):
+                    hf_ckpt = hf_ckpt["model"]
+
+                # Overlay image checkpoint keys (prefixed with detector.)
+                # onto the HF base which has the full detector.* + tracker.*
+                overlay_count = 0
+                for k, v in ckpt.items():
+                    det_key = "detector." + k
+                    if det_key in hf_ckpt:
+                        hf_ckpt[det_key] = v
+                        overlay_count += 1
+                log.info(
+                    "Overlaid %d detector weights from image checkpoint "
+                    "onto video base.", overlay_count,
+                )
+                ckpt = hf_ckpt
+
+            missing, unexpected = model.load_state_dict(ckpt, strict=False)
+            if missing:
+                log.warning("SAM 3 missing keys (%d): %s…",
+                            len(missing), missing[:5])
+            if unexpected:
+                log.warning("SAM 3 unexpected keys (%d): %s…",
+                            len(unexpected), unexpected[:5])
+
+        return model
 
     # -- State management ------------------------------------------------------
 

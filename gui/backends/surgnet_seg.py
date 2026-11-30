@@ -35,13 +35,13 @@ CLASS_NAMES = [
 # Adjust via config `autoseg_class_map` to match your palette.
 DEFAULT_CLASS_MAP: Dict[int, int] = {
     0: 0,   # Background   → background
-    1: 3,   # Abdominal Wall → 3 (Abdominal wall)
-    2: 1,   # Liver         → 1 (Liver)
-    3: 7,   # Gallbladder   → 7 (Gallbladder)
-    4: 5,   # Fat           → 5 (Fat)
-    5: 8,   # Connective T. → 8 (Connective tissue / Cystic plate)
-    6: 11,  # Instruments   → 11 (Monopolar hook — first instrument slot)
-    7: 15,  # Other Anatomy → 15 (Other structure)
+    1: 1,   # Abdominal Wall → 1 (Abdominal wall)
+    2: 2,   # Liver         → 2 (Liver)
+    3: 12,  # Gallbladder   → 12 (Gallbladder Body; old labels cannot split sub-parts)
+    4: 9,   # Fat           → 9 (Fat)
+    5: 6,   # Connective T. → 6 (Connective tissue)
+    6: 20,  # Instruments   → 20 (Other instrument)
+    7: 10,  # Other Anatomy → 10 (Other tissue A)
 }
 
 _preprocess = transforms.Compose([

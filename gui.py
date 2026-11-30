@@ -11,7 +11,7 @@ signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 from argparse import ArgumentParser
 
-from gui.cutie.utils.palette import custom_palette
+from gui.cutie.utils.palette import NUM_OBJECTS
 
 def get_arguments():
     parser = ArgumentParser()
@@ -28,7 +28,10 @@ def get_arguments():
     parser.add_argument('--workspace',
                         help='directory for storing buffered images (if needed) and output masks',
                         default=None)
-    parser.add_argument('--num_objects', type=int, default=len(custom_palette)//3-1) # //3 because RGB, -1 because background
+    parser.add_argument('--num_objects',
+                        type=int,
+                        default=None,
+                        help='deprecated: ignored; class count is driven by gui/cutie/utils/palette.py')
     parser.add_argument('--workspace_init_only', action='store_true',
                         help='initialize the workspace and exit')
     parser.add_argument('--no-gl', action='store_true',
@@ -94,7 +97,12 @@ if __name__ in "__main__":
     if profile:
         with open_dict(cfg):
             cfg['profile'] = True
+    deprecated_num_objects = args.pop('num_objects', None)
+    if deprecated_num_objects is not None:
+        log.warning('--num_objects=%s ignored; class count now comes from palette.py (%s classes).',
+                    deprecated_num_objects, NUM_OBJECTS)
     with open_dict(cfg):
+        cfg['num_objects'] = NUM_OBJECTS
         for k, v in args.items():
             assert k not in cfg, f'Argument {k} already exists in config'
             cfg[k] = v

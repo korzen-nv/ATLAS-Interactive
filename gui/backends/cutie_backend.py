@@ -68,6 +68,15 @@ class CutieBackend:
     def clear_sensory_memory(self) -> None:
         self._core.clear_sensory_memory()
 
+    def clear_permanent_memory(self) -> None:
+        self._core.clear_permanent_memory()
+
+    def clear_working_memory(self) -> None:
+        self._core.clear_working_memory()
+
+    def clear_long_term_memory(self) -> None:
+        self._core.clear_long_term_memory()
+
     def update_config(self, cfg: Any) -> None:
         self._core.update_config(cfg)
 

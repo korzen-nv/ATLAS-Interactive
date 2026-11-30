@@ -338,6 +338,49 @@ class KeyValueMemoryStore:
         for bucket_id in self.buckets:
             self.sieve_by_range(bucket_id, 0, 0, 0)
 
+    def clear_permanent_memory(self):
+        # keep non-permanent tokens, drop permanent prefix
+        for bucket_id in list(self.buckets.keys()):
+            p = self.perm_end_pt[bucket_id]
+            if p == 0:
+                continue
+            object_ids = self.buckets[bucket_id]
+            self.k[bucket_id] = self.k[bucket_id][:, :, p:]
+            self.s[bucket_id] = self.s[bucket_id][:, :, p:]
+            for obj_id in object_ids:
+                self.v[obj_id] = self.v[obj_id][:, :, p:]
+                self.v_t[obj_id] = self.v_t[obj_id][:, p:]
+            self.perm_end_pt[bucket_id] = 0
+            # remove bucket if now empty
+            if self.k[bucket_id].shape[-1] == 0:
+                del self.k[bucket_id]
+                del self.s[bucket_id]
+                for obj_id in object_ids:
+                    del self.v[obj_id]
+                    del self.v_t[obj_id]
+                if self.save_selection and bucket_id in self.e:
+                    del self.e[bucket_id]
+                if self.save_usage:
+                    if bucket_id in self.use_cnt:
+                        del self.use_cnt[bucket_id]
+                    if bucket_id in self.life_cnt:
+                        del self.life_cnt[bucket_id]
+                del self.buckets[bucket_id]
+                del self.perm_end_pt[bucket_id]
+
+    def clear_all(self):
+        self.buckets.clear()
+        self.k.clear()
+        self.v.clear()
+        self.v_t.clear()
+        self.s.clear()
+        self.perm_end_pt.clear()
+        if self.save_selection:
+            self.e.clear()
+        if self.save_usage:
+            self.use_cnt.clear()
+            self.life_cnt.clear()
+
     def get_v_size(self, obj_id: int) -> int:
         return self.v[obj_id].shape[-1]
 

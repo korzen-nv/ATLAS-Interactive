@@ -462,5 +462,20 @@ class MemoryManager:
             self.long_mem.clear_non_permanent_memory()
         self.bucket_value_token_major_cache.clear()
 
+    def clear_permanent_memory(self):
+        self.work_mem.clear_permanent_memory()
+        if self.use_long_term:
+            self.long_mem.clear_permanent_memory()
+        self.bucket_value_token_major_cache.clear()
+
+    def clear_working_memory(self):
+        self.work_mem.clear_non_permanent_memory()
+        self.bucket_value_token_major_cache.clear()
+
+    def clear_long_term_memory(self):
+        if self.use_long_term:
+            self.long_mem.clear_non_permanent_memory()
+            self.bucket_value_token_major_cache.clear()
+
     def clear_sensory_memory(self):
         self.sensory = {}

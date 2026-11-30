@@ -39,6 +39,17 @@ def _check_opengl():
         raise ImportError("PyOpenGL is not installed. Install with: pip install PyOpenGL")
 
 
+def _log_gl_error(label: str) -> None:
+    if not HAS_OPENGL:
+        return
+    try:
+        err = glGetError()
+    except Exception:
+        return
+    if err != GL_NO_ERROR:
+        log.warning("OpenGL error after %s: 0x%x", label, int(err))
+
+
 class GLCanvasWidget(QOpenGLWidget):
     """OpenGL canvas that composites image + mask overlays via GLSL."""
 
@@ -48,11 +59,13 @@ class GLCanvasWidget(QOpenGLWidget):
 
         fmt = QSurfaceFormat()
         fmt.setVersion(3, 3)
-        fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+        fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.NoProfile)
+        fmt.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)
         fmt.setSwapBehavior(QSurfaceFormat.SwapBehavior.DoubleBuffer)
         QSurfaceFormat.setDefaultFormat(fmt)
 
         super().__init__(parent)
+        self.setFormat(fmt)
 
         self.image_h = image_h
         self.image_w = image_w
@@ -93,6 +106,9 @@ class GLCanvasWidget(QOpenGLWidget):
         self._use_soft_prob = False
         self._target_objects = []
         self._gl_initialized = False
+        self._init_failed = False
+        self._init_error = None
+        self._pending_update = None
 
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(100, 100)
@@ -101,28 +117,44 @@ class GLCanvasWidget(QOpenGLWidget):
     # ── QOpenGLWidget lifecycle ───────────────────────────────────────────
 
     def initializeGL(self):
-        glClearColor(0.12, 0.12, 0.12, 1.0)
-        glDisable(GL_DEPTH_TEST)
-        glEnable(GL_BLEND)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-        # RGB rows (3 bytes/pixel) are not always 4-byte aligned — tell OpenGL
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
-
-        self._compile_shaders()
-        self._create_fullscreen_quad()
-        self._create_textures()
-        self._upload_color_map()
-
-        # Try CUDA-GL interop (Phase 2 will populate _init_cuda_interop)
         try:
-            self._init_cuda_interop()
-        except Exception as e:
-            log.info("CUDA-GL interop not available: %s", e)
-            self._interop_available = False
+            glClearColor(0.12, 0.12, 0.12, 1.0)
+            glDisable(GL_DEPTH_TEST)
+            glEnable(GL_BLEND)
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            # RGB rows (3 bytes/pixel) are not always 4-byte aligned — tell OpenGL
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
 
-        self._gl_initialized = True
-        log.info("GLCanvasWidget initialized: %dx%d, %d objects, interop=%s",
-                 self.image_w, self.image_h, self.num_objects, self._interop_available)
+            self._compile_shaders()
+            self._create_fullscreen_quad()
+            self._create_textures()
+            self._upload_color_map()
+            _log_gl_error("texture initialization")
+            self._display_rect = (0, 0, max(1, self.width()), max(1, self.height()))
+
+            # Try CUDA-GL interop (Phase 2 will populate _init_cuda_interop)
+            try:
+                self._init_cuda_interop()
+            except Exception as e:
+                log.info("CUDA-GL interop not available: %s", e)
+                self._interop_available = False
+
+            self._gl_initialized = True
+            self._replay_pending_update_current()
+            try:
+                renderer = glGetString(GL_RENDERER)
+                version = glGetString(GL_VERSION)
+                log.info("GL renderer: %s | version: %s",
+                         renderer.decode() if renderer else "unknown",
+                         version.decode() if version else "unknown")
+            except Exception:
+                pass
+            log.info("GLCanvasWidget initialized: %dx%d, %d objects, interop=%s",
+                     self.image_w, self.image_h, self.num_objects, self._interop_available)
+        except Exception as e:
+            self._init_failed = True
+            self._init_error = str(e)
+            log.exception("GLCanvasWidget initializeGL failed")
 
     def resizeGL(self, w: int, h: int):
         img_aspect = self.image_w / self.image_h
@@ -182,6 +214,11 @@ class GLCanvasWidget(QOpenGLWidget):
 
         # Viewport to aspect-correct region
         x, y, w, h = self._display_rect
+        if w <= 1 or h <= 1:
+            w = max(1, self.width())
+            h = max(1, self.height())
+            x = 0
+            y = 0
         glViewport(x, y, w, h)
 
         # Draw fullscreen quad
@@ -190,13 +227,18 @@ class GLCanvasWidget(QOpenGLWidget):
         glBindVertexArray(0)
 
         glUseProgram(0)
+        _log_gl_error("paintGL")
 
     # ── Shader compilation ────────────────────────────────────────────────
 
     def _compile_shaders(self):
         vs = gl_shaders_mod.compileShader(VERTEX_SHADER, GL_VERTEX_SHADER)
         fs = gl_shaders_mod.compileShader(FRAGMENT_SHADER, GL_FRAGMENT_SHADER)
-        self._program = gl_shaders_mod.compileProgram(vs, fs)
+        # PyOpenGL validates immediately after linking, before sampler uniforms
+        # have been assigned texture units. With multiple sampler types that can
+        # trigger a false validation failure because every sampler defaults to
+        # unit 0. Link first, then assign sampler bindings explicitly.
+        self._program = gl_shaders_mod.compileProgram(vs, fs, validate=False)
 
         # Cache uniform locations
         uniforms = [
@@ -206,6 +248,14 @@ class GLCanvasWidget(QOpenGLWidget):
         ]
         for name in uniforms:
             self._u[name] = glGetUniformLocation(self._program, name)
+
+        glUseProgram(self._program)
+        glUniform1i(self._u['tex_image'], 0)
+        glUniform1i(self._u['tex_mask'], 1)
+        glUniform1i(self._u['tex_color_map'], 2)
+        glUniform1i(self._u['tex_overlay'], 3)
+        glUniform1i(self._u['tex_prob'], 4)
+        glUseProgram(0)
 
     # ── Fullscreen quad ───────────────────────────────────────────────────
 
@@ -334,32 +384,22 @@ class GLCanvasWidget(QOpenGLWidget):
             overlay_tensor: optional (4, H, W) float32 CUDA tensor
         """
         if not self._gl_initialized:
+            self._pending_update = (
+                'gpu',
+                {
+                    'image_tensor': image_tensor.detach().clone(),
+                    'prob_tensor': prob_tensor.detach().clone(),
+                    'mode': mode,
+                    'target_objects': list(target_objects),
+                    'alpha': alpha,
+                    'overlay_tensor': None if overlay_tensor is None else overlay_tensor.detach().clone(),
+                },
+            )
             return
 
         self.makeCurrent()
-
-        if self._interop_available:
-            self._cuda_upload_image(image_tensor)
-            self._cuda_upload_prob(prob_tensor)
-            if overlay_tensor is not None:
-                self._cuda_upload_overlay(overlay_tensor)
-            self._use_soft_prob = True
-        else:
-            # Fallback: transfer to CPU and use numpy path
-            import torch
-            img_np = (image_tensor.permute(1, 2, 0) * 255).byte().cpu().numpy()
-            prob_np = prob_tensor.cpu().numpy()
-            self._cpu_upload_image_np(img_np)
-            self._cpu_upload_prob_np(prob_np)
-            if overlay_tensor is not None:
-                ov_np = (overlay_tensor.permute(1, 2, 0) * 255).byte().cpu().numpy()
-                self._cpu_upload_overlay_np(ov_np)
-            self._use_soft_prob = True
-
-        self._mode = MODE_FROM_NAME.get(mode, MODE_FROM_NAME['davis'])
-        self._alpha = alpha
-        self._target_objects = list(target_objects)
-
+        self._apply_gpu_update_current(
+            image_tensor, prob_tensor, mode, target_objects, alpha=alpha, overlay_tensor=overlay_tensor)
         self.doneCurrent()
         self.update()
 
@@ -380,20 +420,22 @@ class GLCanvasWidget(QOpenGLWidget):
             overlay_np: optional (H, W, 4) uint8 RGBA overlay
         """
         if not self._gl_initialized:
+            self._pending_update = (
+                'numpy',
+                {
+                    'image_np': np.ascontiguousarray(image_np).copy(),
+                    'mask_np': np.ascontiguousarray(mask_np).copy(),
+                    'mode': mode,
+                    'target_objects': list(target_objects),
+                    'alpha': alpha,
+                    'overlay_np': None if overlay_np is None else np.ascontiguousarray(overlay_np).copy(),
+                },
+            )
             return
 
         self.makeCurrent()
-
-        self._cpu_upload_image_np(image_np)
-        self._cpu_upload_mask_np(mask_np)
-        if overlay_np is not None:
-            self._cpu_upload_overlay_np(overlay_np)
-
-        self._use_soft_prob = False
-        self._mode = MODE_FROM_NAME.get(mode, MODE_FROM_NAME['davis'])
-        self._alpha = alpha
-        self._target_objects = list(target_objects)
-
+        self._apply_numpy_update_current(
+            image_np, mask_np, mode, target_objects, alpha=alpha, overlay_np=overlay_np)
         self.doneCurrent()
         self.update()
 
@@ -406,10 +448,58 @@ class GLCanvasWidget(QOpenGLWidget):
         already composited on CPU.
         """
         if not self._gl_initialized:
+            self._pending_update = (
+                'canvas',
+                {
+                    'image': np.ascontiguousarray(image).copy(),
+                },
+            )
             return
 
         self.makeCurrent()
+        self._apply_canvas_image_current(image)
+        self.doneCurrent()
+        self.update()
 
+    def _apply_gpu_update_current(self, image_tensor, prob_tensor,
+                                  mode: str, target_objects: List[int],
+                                  alpha: float = 0.5,
+                                  overlay_tensor=None):
+        if self._interop_available:
+            self._cuda_upload_image(image_tensor)
+            self._cuda_upload_prob(prob_tensor)
+            if overlay_tensor is not None:
+                self._cuda_upload_overlay(overlay_tensor)
+            self._use_soft_prob = True
+        else:
+            img_np = (image_tensor.permute(1, 2, 0) * 255).byte().cpu().numpy()
+            prob_np = prob_tensor.cpu().numpy()
+            self._cpu_upload_image_np(img_np)
+            self._cpu_upload_prob_np(prob_np)
+            if overlay_tensor is not None:
+                ov_np = (overlay_tensor.permute(1, 2, 0) * 255).byte().cpu().numpy()
+                self._cpu_upload_overlay_np(ov_np)
+            self._use_soft_prob = True
+
+        self._mode = MODE_FROM_NAME.get(mode, MODE_FROM_NAME['davis'])
+        self._alpha = alpha
+        self._target_objects = list(target_objects)
+
+    def _apply_numpy_update_current(self, image_np: np.ndarray, mask_np: np.ndarray,
+                                    mode: str, target_objects: List[int],
+                                    alpha: float = 0.5,
+                                    overlay_np: Optional[np.ndarray] = None):
+        self._cpu_upload_image_np(image_np)
+        self._cpu_upload_mask_np(mask_np)
+        if overlay_np is not None:
+            self._cpu_upload_overlay_np(overlay_np)
+
+        self._use_soft_prob = False
+        self._mode = MODE_FROM_NAME.get(mode, MODE_FROM_NAME['davis'])
+        self._alpha = alpha
+        self._target_objects = list(target_objects)
+
+    def _apply_canvas_image_current(self, image: np.ndarray):
         if image.ndim == 3 and image.shape[2] == 4:
             # RGBA → composite on green background (match existing behavior)
             rgb = image[:, :, :3].astype(np.float32)
@@ -423,24 +513,43 @@ class GLCanvasWidget(QOpenGLWidget):
         self._mode = MODE_PRECOMPOSITED
         self._use_soft_prob = False
 
-        self.doneCurrent()
+    def _replay_pending_update_current(self):
+        if self._pending_update is None:
+            return
+
+        kind, payload = self._pending_update
+        self._pending_update = None
+
+        if kind == 'gpu':
+            self._apply_gpu_update_current(**payload)
+        elif kind == 'numpy':
+            self._apply_numpy_update_current(**payload)
+        elif kind == 'canvas':
+            self._apply_canvas_image_current(**payload)
+
         self.update()
 
     # ── CPU upload helpers ────────────────────────────────────────────────
 
     def _cpu_upload_image_np(self, image: np.ndarray):
-        """Upload (H, W, 3) uint8 or float32 image to tex_image."""
+        """Upload (H, W, 3/4) uint8 or float32 image to the RGBA image texture."""
         image = np.ascontiguousarray(image)
         glBindTexture(GL_TEXTURE_2D, self._tex_image)
         if image.dtype == np.uint8:
-            # Convert to float in-place on GPU via GL
+            if image.ndim == 3 and image.shape[2] == 3:
+                alpha = np.full((self.image_h, self.image_w, 1), 255, dtype=np.uint8)
+                image = np.concatenate([image, alpha], axis=2)
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                             self.image_w, self.image_h,
-                            GL_RGB, GL_UNSIGNED_BYTE, image)
+                            GL_RGBA, GL_UNSIGNED_BYTE, image)
         else:
+            if image.ndim == 3 and image.shape[2] == 3:
+                alpha = np.ones((self.image_h, self.image_w, 1), dtype=image.dtype)
+                image = np.concatenate([image, alpha], axis=2)
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                             self.image_w, self.image_h,
-                            GL_RGB, GL_FLOAT, image)
+                            GL_RGBA, GL_FLOAT, image)
+        _log_gl_error("image upload")
 
     def _cpu_upload_mask_np(self, mask: np.ndarray):
         """Upload (H, W) uint8 hard mask to tex_mask."""
@@ -449,6 +558,7 @@ class GLCanvasWidget(QOpenGLWidget):
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                         self.image_w, self.image_h,
                         GL_RED, GL_UNSIGNED_BYTE, mask)
+        _log_gl_error("mask upload")
 
     def _cpu_upload_prob_np(self, prob: np.ndarray):
         """Upload (K+1, H, W) float32 probability array to tex_prob."""
@@ -460,6 +570,7 @@ class GLCanvasWidget(QOpenGLWidget):
                             0, 0, k,
                             self.image_w, self.image_h, 1,
                             GL_RED, GL_FLOAT, layer)
+        _log_gl_error("probability upload")
 
     def _cpu_upload_overlay_np(self, overlay: np.ndarray):
         """Upload (H, W, 4) uint8 or float32 RGBA overlay to tex_overlay."""
@@ -473,6 +584,7 @@ class GLCanvasWidget(QOpenGLWidget):
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                             self.image_w, self.image_h,
                             GL_RGBA, GL_FLOAT, overlay)
+        _log_gl_error("overlay upload")
 
     # ── CUDA upload methods ─────────────────────────────────────────────
 

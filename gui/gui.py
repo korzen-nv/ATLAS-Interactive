@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QWidget, QComboBox, QCheckBox, QHBoxLayout, QLabe
                                QTextEdit, QSpinBox, QPlainTextEdit, QVBoxLayout, QSizePolicy,
                                QButtonGroup, QSlider, QRadioButton, QApplication, QFileDialog,
                                QListWidget, QListWidgetItem, QScrollArea, QFrame, QDoubleSpinBox,
-                               QGroupBox)
+                               QGroupBox, QLineEdit)
 
 from PySide6.QtGui import (QKeySequence, QShortcut, QTextCursor, QImage, QPixmap, QIcon, QPainter,
                             QColor, QPolygonF)
@@ -283,7 +283,7 @@ class GUI(QWidget):
 
         self.object_class_combo = QComboBox()
         for obj_id in range(1, controller.num_objects + 1):
-            class_name = custom_names[obj_id]  # assuming `custom_names` is a list or dict
+            class_name = custom_names.get(obj_id, f'Class {obj_id}')
             self.object_class_combo.addItem(class_name, obj_id)  # store obj_id as userData
 
         self.object_class_combo.currentIndexChanged.connect(self.on_class_combo_changed)
@@ -343,22 +343,21 @@ class GUI(QWidget):
             except Exception as e:
                 print(f"GL canvas unavailable ({e}), falling back to QLabel")
         if not self._gl_canvas_active:
-            self.main_canvas = QLabel()
-            self.main_canvas.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            self.main_canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.main_canvas.setMinimumSize(100, 100)
+            self.main_canvas = self._create_label_canvas()
 
-        self.main_canvas.mousePressEvent = self.on_mouse_press
-        self.main_canvas.mouseMoveEvent = self.on_mouse_motion
-        self.main_canvas.setMouseTracking(True)
-        self.main_canvas.mouseReleaseEvent = self.on_mouse_release
+        self._bind_canvas_events(self.main_canvas)
 
         # clearing memory
         self.clear_all_mem_button = QPushButton('Reset all memory')
         self.clear_all_mem_button.clicked.connect(controller.on_clear_memory)
         self.clear_non_perm_mem_button = QPushButton('Reset non-permanent memory')
         self.clear_non_perm_mem_button.clicked.connect(controller.on_clear_non_permanent_memory)
+        self.clear_perm_mem_button = QPushButton('Reset permanent')
+        self.clear_perm_mem_button.clicked.connect(controller.on_clear_permanent_memory)
+        self.clear_work_mem_button = QPushButton('Reset working')
+        self.clear_work_mem_button.clicked.connect(controller.on_clear_working_memory)
+        self.clear_long_mem_button = QPushButton('Reset long-term')
+        self.clear_long_mem_button.clicked.connect(controller.on_clear_long_term_memory)
 
         # displaying memory usage
         self.perm_mem_gauge, self.perm_mem_gauge_layout = create_gauge('Permanent memory size')
@@ -383,6 +382,13 @@ class GUI(QWidget):
         self.mem_every_box, self.mem_every_box_layout = create_parameter_box(
             1, 100, 'Memory frame every (r)', callback=controller.update_config)
 
+        # batch permanent memory injection
+        self.perm_inject_every, self.perm_inject_every_layout = create_parameter_box(
+            11, 300, 'Inject every N frames', callback=self._on_perm_inject_every_changed)
+        self.perm_inject_button = QPushButton('Inject masks to permanent memory')
+        self.perm_inject_button.clicked.connect(controller.on_batch_inject_permanent_memory)
+        self.perm_inject_every.setValue(50)
+
         # import mask/layer
         self.import_mask_button = QPushButton('Import mask')
         self.import_mask_button.clicked.connect(controller.on_import_mask)
@@ -392,6 +398,16 @@ class GUI(QWidget):
         # auto-segment (SurgNetXL)
         self.auto_seg_button = QPushButton('Auto-segment (A)')
         self.auto_seg_button.clicked.connect(controller.on_auto_segment)
+
+        # text prompt (SAM 3)
+        self.text_prompt_input = QLineEdit()
+        self.text_prompt_input.setPlaceholderText('Text prompt, e.g. "liver"…')
+        self.text_prompt_input.setMaximumWidth(200)
+        self.text_prompt_input.returnPressed.connect(
+            lambda: controller.on_text_prompt(self.text_prompt_input.text()))
+        self.text_prompt_button = QPushButton('Segment Text')
+        self.text_prompt_button.clicked.connect(
+            lambda: controller.on_text_prompt(self.text_prompt_input.text()))
 
         # change point detection (SurgeNetXL embeddings)
         self.detect_changes_button = QPushButton('Detect Changes (H)')
@@ -497,6 +513,7 @@ class GUI(QWidget):
 
         # Drawing area main canvas
         draw_area = QHBoxLayout()
+        self._draw_area_layout = draw_area
         draw_area.addWidget(self.class_power_panel, 0)
         draw_area.addWidget(self.main_canvas, 4)
 
@@ -513,10 +530,17 @@ class GUI(QWidget):
         right_area.addLayout(self.torch_mem_gauge_layout)
         right_area.addWidget(self.clear_all_mem_button)
         right_area.addWidget(self.clear_non_perm_mem_button)
+        mem_clear_row = QHBoxLayout()
+        mem_clear_row.addWidget(self.clear_perm_mem_button)
+        mem_clear_row.addWidget(self.clear_work_mem_button)
+        mem_clear_row.addWidget(self.clear_long_mem_button)
+        right_area.addLayout(mem_clear_row)
         right_area.addLayout(self.work_mem_min_layout)
         right_area.addLayout(self.work_mem_max_layout)
         right_area.addLayout(self.long_mem_max_layout)
         right_area.addLayout(self.mem_every_box_layout)
+        right_area.addLayout(self.perm_inject_every_layout)
+        right_area.addWidget(self.perm_inject_button)
 
         # import mask/layer
         import_area = QHBoxLayout()
@@ -525,6 +549,10 @@ class GUI(QWidget):
         import_area.addWidget(self.import_layer_button)
         import_area.addWidget(self.auto_seg_button)
         right_area.addLayout(import_area)
+        text_prompt_area = QHBoxLayout()
+        text_prompt_area.addWidget(self.text_prompt_input)
+        text_prompt_area.addWidget(self.text_prompt_button)
+        right_area.addLayout(text_prompt_area)
         right_area.addWidget(self.detect_changes_button)
         right_area.addLayout(self.change_sensitivity_layout)
 
@@ -566,13 +594,26 @@ class GUI(QWidget):
         self.gpu_timer.timeout.connect(controller.on_gpu_timer)
         self.gpu_timer.setInterval(2000)
         self.gpu_timer.start()
+        self._gl_startup_check_attempts = 0
 
-        # Objects shortcuts
-        for i in range(1, controller.num_objects + 1):
-            QShortcut(QKeySequence(str(i)),
-                      self).activated.connect(functools.partial(controller.hit_number_key, i))
-            QShortcut(QKeySequence(f"Ctrl+{i}"),
-                      self).activated.connect(functools.partial(controller.hit_number_key, i))
+        # Object shortcuts on the top-row number keys:
+        #   1..9      -> classes 1..9
+        #   Ctrl+1..9 -> classes 11..19
+        #   Alt+1..9  -> classes 21..29
+        # This stays stable even when the palette defines >9 classes.
+        shortcut_groups = (
+            ("", 0),
+            ("Ctrl+", 10),
+            ("Alt+", 20),
+        )
+        for prefix, offset in shortcut_groups:
+            for digit in range(1, 10):
+                obj_id = offset + digit
+                if obj_id > controller.num_objects:
+                    continue
+                QShortcut(QKeySequence(f"{prefix}{digit}"),
+                          self).activated.connect(
+                              functools.partial(controller.hit_number_key, obj_id))
 
         # next/prev frame shortcuts
         QShortcut(QKeySequence(Qt.Key.Key_Left), self).activated.connect(controller.on_prev_frame)
@@ -675,6 +716,10 @@ class GUI(QWidget):
         QShortcut(QKeySequence(Qt.Key.Key_X | Qt.KeyboardModifier.ShiftModifier),
                     self).activated.connect(controller.on_clear_masks_to_end)
 
+        # text prompt focus
+        QShortcut(QKeySequence(Qt.Key.Key_T | Qt.KeyboardModifier.ControlModifier),
+                    self).activated.connect(self.text_prompt_input.setFocus)
+
         # quit shortcut
         QShortcut(QKeySequence(Qt.Key.Key_Q), self).activated.connect(self.close)
 
@@ -702,6 +747,55 @@ class GUI(QWidget):
         self.object_dial.blockSignals(False)
 
         self.controller.on_object_dial_change()
+
+    def _create_label_canvas(self):
+        canvas = QLabel()
+        canvas.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        canvas.setMinimumSize(100, 100)
+        return canvas
+
+    def _bind_canvas_events(self, canvas):
+        canvas.mousePressEvent = self.on_mouse_press
+        canvas.mouseMoveEvent = self.on_mouse_motion
+        canvas.setMouseTracking(True)
+        canvas.mouseReleaseEvent = self.on_mouse_release
+
+    def begin_gl_startup_check(self):
+        if not self._gl_canvas_active:
+            return
+        QTimer.singleShot(250, self._verify_gl_canvas_startup)
+
+    def _verify_gl_canvas_startup(self):
+        if not self._gl_canvas_active:
+            return
+        canvas = self.main_canvas
+        if getattr(canvas, '_gl_initialized', False):
+            return
+        if getattr(canvas, '_init_failed', False):
+            self._fallback_from_gl(
+                getattr(canvas, '_init_error', None) or 'OpenGL initialization failed')
+            return
+        self._gl_startup_check_attempts += 1
+        if self._gl_startup_check_attempts >= 8:
+            self._fallback_from_gl('OpenGL canvas did not initialize')
+            return
+        QTimer.singleShot(250, self._verify_gl_canvas_startup)
+
+    def _fallback_from_gl(self, reason: str):
+        if not self._gl_canvas_active:
+            return
+        print(f'GL canvas failed ({reason}), falling back to QLabel')
+        old_canvas = self.main_canvas
+        self.main_canvas = self._create_label_canvas()
+        self._bind_canvas_events(self.main_canvas)
+        self._draw_area_layout.replaceWidget(old_canvas, self.main_canvas)
+        old_canvas.hide()
+        old_canvas.deleteLater()
+        self._gl_canvas_active = False
+        self.main_canvas.show()
+        QTimer.singleShot(0, self.controller.show_current_frame)
 
     def resizeEvent(self, event):
         self.controller.show_current_frame()
@@ -859,6 +953,11 @@ class GUI(QWidget):
 
     def _on_display_skip_changed(self, value):
         self.display_skip_label.setText(f'Disp skip: {value}')
+
+    def _on_perm_inject_every_changed(self, value):
+        if not hasattr(self, 'perm_inject_button'):
+            return
+        self.perm_inject_button.setText(f'Inject masks to permanent memory (every {value})')
 
     def on_play_video(self):
         if self.timer.isActive():

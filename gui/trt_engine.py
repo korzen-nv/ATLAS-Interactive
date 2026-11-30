@@ -36,6 +36,12 @@ try:
 except ImportError:
     pass
 
+_TRT_ONNX_OPSET = 18
+if _TRT_AVAILABLE:
+    _TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
+else:
+    _TRT_LOGGER = None
+
 
 def is_available() -> bool:
     """Return True if the ``tensorrt`` Python package is importable."""
@@ -137,8 +143,7 @@ class TRTEncoder:
 
         self._device = torch.device(device)
 
-        trt_logger = trt.Logger(trt.Logger.WARNING)
-        runtime = trt.Runtime(trt_logger)
+        runtime = trt.Runtime(_TRT_LOGGER)
         with torch.cuda.device(self._device):
             self._engine = runtime.deserialize_cuda_engine(engine_bytes)
         self._context = self._engine.create_execution_context()
@@ -309,21 +314,24 @@ def _onnx_to_trt(
             str(onnx_path),
             input_names=input_names,
             output_names=output_names,
-            opset_version=17,
+            # PyTorch 2.11 exports parts of these graphs with opset 18
+            # semantics (notably Resize); requesting 17 forces a downgrade
+            # attempt that fails noisily before TRT still parses the opset-18
+            # graph. Export at 18 directly to avoid repeated warnings.
+            opset_version=_TRT_ONNX_OPSET,
             do_constant_folding=True,
         )
     log.info("%s: ONNX exported → %s", label, onnx_path)
 
     # Step 2: parse ONNX into a TRT network
-    trt_logger = trt.Logger(trt.Logger.WARNING)
-    builder = trt.Builder(trt_logger)
+    builder = trt.Builder(_TRT_LOGGER)
 
     try:
         flag = 1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
     except AttributeError:
         flag = 0
     network = builder.create_network(flag)
-    parser = trt.OnnxParser(network, trt_logger)
+    parser = trt.OnnxParser(network, _TRT_LOGGER)
 
     if not parser.parse_from_file(str(onnx_path)):
         for j in range(parser.num_errors):
@@ -496,8 +504,7 @@ class TRTMaskDecoder:
             raise RuntimeError("tensorrt not installed")
 
         self._device = torch.device(device)
-        trt_logger = trt.Logger(trt.Logger.WARNING)
-        runtime = trt.Runtime(trt_logger)
+        runtime = trt.Runtime(_TRT_LOGGER)
         with torch.cuda.device(self._device):
             self._engine = runtime.deserialize_cuda_engine(engine_bytes)
         self._context = self._engine.create_execution_context()
@@ -1006,8 +1013,7 @@ class TRTReadout:
             raise RuntimeError("tensorrt not installed")
 
         self._device = torch.device(device)
-        trt_logger = trt.Logger(trt.Logger.WARNING)
-        runtime = trt.Runtime(trt_logger)
+        runtime = trt.Runtime(_TRT_LOGGER)
         with torch.cuda.device(self._device):
             self._engine = runtime.deserialize_cuda_engine(engine_bytes)
         self._context = self._engine.create_execution_context()

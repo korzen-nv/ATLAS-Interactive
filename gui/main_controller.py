@@ -241,6 +241,12 @@ class MainController():
         self._brush_drawing = False
 
         self.gui.show()
+        self.gui.begin_gl_startup_check()
+        if self.gui._gl_canvas_active:
+            # The first frame may be queued before the QOpenGLWidget has a
+            # valid context. Re-render once the event loop processes show/GL init.
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, self.show_current_frame)
         self._refresh_global_memory_list()
         self._update_mask_slot_buttons()
         self.gui.text('Initialized.')
@@ -664,7 +670,10 @@ class MainController():
                 self.device, non_blocking=True)
 
     def compose_current_im(self):
-        prob_np = self.curr_prob.cpu().numpy() if self.curr_prob is not None else None
+        # Only materialize full probabilities on CPU for soft-mask visualization.
+        prob_np = None
+        if self.vis_mode == 'soft' and self.curr_prob is not None:
+            prob_np = self.curr_prob.cpu().numpy()
         self.vis_image = get_visualization(self.vis_mode, self.curr_image_np, self.curr_mask,
                                            self.overlay_layer, self.vis_target_objects,
                                            prob_np=prob_np,
@@ -736,12 +745,9 @@ class MainController():
                 self.res_man.save_soft_mask(self.curr_ti, self.curr_prob.cpu().numpy())
             return
 
-        # Legacy CPU path: torch overlay functions mutate image in-place.
-        self.vis_image = get_visualization_torch(self.vis_mode, self.curr_image_torch,
-                                                 vis_prob, self.overlay_layer_torch,
-                                                 self.vis_target_objects,
-                                                 selected_obj=self.curr_object)
-        self.curr_image_torch = None
+        # Non-GL fallback: stay on the CPU image+mask path to avoid copying the
+        # full composited frame back from CUDA on every preview update.
+        self.compose_current_im()
         self.vis_image = np.ascontiguousarray(self.vis_image)
         save_visualization = self.save_visualization_mode in [
             'Propagation only (higher quality)', 'Always'
@@ -750,8 +756,6 @@ class MainController():
             self.res_man.save_visualization(self.curr_ti, self.vis_mode, self.vis_image)
         if self.save_soft_mask and not invalid_soft_mask:
             self.res_man.save_soft_mask(self.curr_ti, self.curr_prob.cpu().numpy())
-        if self._show_mask_diff:
-            self.vis_image = self._apply_mask_diff(self.vis_image)
         self.gui.set_canvas(self.vis_image)
 
     def _has_cpu_overlays(self) -> bool:
@@ -1148,6 +1152,44 @@ class MainController():
             self.gui.tl_slider.set_markers(self.permanent_memory_frames)
             self.update_memory_gauges()
             self.update_gpu_gauges()
+
+    def on_batch_inject_permanent_memory(self):
+        every_n = self.gui.perm_inject_every.value()
+        frame_indices = list(range(0, self.T, every_n))
+        if not frame_indices:
+            self.gui.text('No frames to inject.')
+            return
+
+        self.gui.text(f'Injecting {len(frame_indices)} frames to permanent memory (every {every_n})...')
+        self.gui.perm_inject_button.setEnabled(False)
+        self.gui.process_events()
+
+        injected = 0
+        for ti in frame_indices:
+            mask_np = self.res_man.get_mask(ti)
+            if mask_np is None or mask_np.max() == 0:
+                continue
+
+            image_np = self.res_man.get_image(ti)
+            image_torch = to_tensor(image_np).to(self.device)
+            mask_torch = torch.from_numpy(mask_np.astype(np.int64)).to(self.device)
+            objects = sorted(set(int(v) for v in np.unique(mask_np)) - {0})
+
+            with autocast(self.device, enabled=(self.amp and self.device == 'cuda')):
+                self.processor.inject_permanent_memory(image_torch, mask_torch, objects)
+
+            self.permanent_memory_frames.add(ti)
+            injected += 1
+
+            if injected % 5 == 0:
+                self.gui.text(f'  Injected {injected}/{len(frame_indices)} frames...')
+                self.gui.process_events()
+
+        self.gui.tl_slider.set_markers(self.permanent_memory_frames)
+        self.update_memory_gauges()
+        self.update_gpu_gauges()
+        self.gui.perm_inject_button.setEnabled(True)
+        self.gui.text(f'Done — injected {injected} frames to permanent memory.')
 
     def on_play_video_timer(self):
         self.curr_ti += 1
@@ -1555,6 +1597,47 @@ class MainController():
         self.update_gpu_gauges()
         self.update_memory_gauges()
 
+    def on_clear_permanent_memory(self):
+        if not hasattr(self.processor, 'clear_permanent_memory'):
+            self.gui.text('Not supported by this backend.')
+            return
+        self.processor.clear_permanent_memory()
+        self.permanent_memory_frames.clear()
+        self.gui.tl_slider.set_markers(self.permanent_memory_frames)
+        if 'cuda' in self.device:
+            torch.cuda.empty_cache()
+        elif 'mps' in self.device:
+            mps.empty_cache()
+        self.update_gpu_gauges()
+        self.update_memory_gauges()
+        self.gui.text('Permanent memory cleared.')
+
+    def on_clear_working_memory(self):
+        if not hasattr(self.processor, 'clear_working_memory'):
+            self.gui.text('Not supported by this backend.')
+            return
+        self.processor.clear_working_memory()
+        if 'cuda' in self.device:
+            torch.cuda.empty_cache()
+        elif 'mps' in self.device:
+            mps.empty_cache()
+        self.update_gpu_gauges()
+        self.update_memory_gauges()
+        self.gui.text('Working memory cleared.')
+
+    def on_clear_long_term_memory(self):
+        if not hasattr(self.processor, 'clear_long_term_memory'):
+            self.gui.text('Not supported by this backend.')
+            return
+        self.processor.clear_long_term_memory()
+        if 'cuda' in self.device:
+            torch.cuda.empty_cache()
+        elif 'mps' in self.device:
+            mps.empty_cache()
+        self.update_gpu_gauges()
+        self.update_memory_gauges()
+        self.gui.text('Long-term memory cleared.')
+
     def on_import_mask(self):
         file_name = self.gui.open_file('Mask')
         if len(file_name) == 0:
@@ -1635,6 +1718,39 @@ class MainController():
         self.save_current_mask()
         self.show_current_frame()
         self.gui.text(f'Auto-segmented frame {self.curr_ti}.')
+
+    def on_text_prompt(self, text: str):
+        """Segment the current frame using a text prompt (SAM 3 VG pipeline)."""
+        if self.propagating:
+            return
+        text = text.strip()
+        if not text:
+            return
+
+        if not getattr(self._propagation, 'supports_text_prompts', False):
+            self.gui.text('Text prompts not supported by this backend.')
+            return
+
+        self.gui.text(f'Text prompt "{text}" on frame {self.curr_ti}, object {self.curr_object}...')
+        self.gui.process_events()
+
+        try:
+            prob = self._propagation.add_text_prompt(
+                frame_idx=self.curr_ti,
+                obj_id=self.curr_object,
+                text=text,
+            )
+        except Exception as e:
+            self.gui.text(f'Text prompt failed: {e}')
+            return
+
+        self._snapshot_mask()
+        self.curr_prob = prob
+        self.curr_mask = self._prob_to_mask(prob)
+        self.save_current_mask()
+        self.show_current_frame()
+        self.gui.text_prompt_input.clear()
+        self.gui.text(f'Text prompt "{text}" applied to object {self.curr_object}.')
 
     # -- Global memory (cross-video exemplars) ----------------------------------
 

@@ -45,7 +45,7 @@ dependencies = [
   'requests',
   'pyqtdarktheme',
   'sam2',
-  'sam3 @ file:///home/pkorzeniowsk/Projects/sam3/sam3',
+  'sam3 @ file:///media/pkorzeniowsk/DEV/Projects_2/sam3/sam3',
   'cc-torch @ git+https://github.com/ronghanghu/cc_torch.git@446e9360ed10d3c8d03925ccb5f220ccb62009de',
   'flash-attn-3 == 3.0.0; sys_platform == "linux"',
   'ninja >= 1.13.0',
@@ -54,6 +54,7 @@ dependencies = [
   "pyopengl>=3.1.10",
   "torchao>=0.17.0",
   "onnxscript>=0.6.2",
+  "tensorrt>=10.0",
 ]
 
 [project.optional-dependencies]

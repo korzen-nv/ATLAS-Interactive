@@ -61,7 +61,8 @@ def downsample_to_size(x: torch.Tensor, size: Iterable[int]) -> torch.Tensor:
 
 # @torch.jit.script
 def aggregate(prob: torch.Tensor, dim: int) -> torch.Tensor:
-    with torch.cuda.amp.autocast(enabled=False):
+    with torch.amp.autocast(device_type='cuda' if torch.cuda.is_available() else 'cpu',
+                            enabled=False):
         prob = prob.float()
         new_prob = torch.cat([torch.prod(1 - prob, dim=dim, keepdim=True), prob],
                              dim).clamp(1e-7, 1 - 1e-7)
