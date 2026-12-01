@@ -272,8 +272,14 @@ class Sam2PropagationBackend:
             )
             self._object_ids.add(obj_id)
 
-        # Store for permanent / re-anchor
-        anchor_data = (mask.clone().cpu(), list(objects))
+        # Store as an index mask so replay (idx_mask=True) is always correct.
+        if idx_mask:
+            idx_store = mask.clone().cpu()
+        else:
+            idx_store = torch.zeros(mask.shape[-2:], dtype=torch.long)
+            for obj_id, bmask in binary_masks.items():
+                idx_store[bmask.cpu() > 0] = obj_id
+        anchor_data = (idx_store, list(objects))
         self._all_anchors[self._curr_ti] = anchor_data
         if force_permanent:
             self._permanent_anchors[self._curr_ti] = anchor_data
@@ -313,10 +319,10 @@ class Sam2PropagationBackend:
             prob[0] = 1.0
             return prob
 
-        # masks: (num_objects, 1, H, W) bool tensor from SAM
+        # masks: (num_objects, 1, H, W) logits from SAM — convert to probabilities
         mask_dict = {}
         for i, oid in enumerate(obj_ids):
-            mask_dict[int(oid)] = masks[i].squeeze(0).float()
+            mask_dict[int(oid)] = torch.sigmoid(masks[i].squeeze(0).float())
         return self._binary_dict_to_prob(mask_dict)
 
     def inject_permanent_memory(self, image, mask, objects):

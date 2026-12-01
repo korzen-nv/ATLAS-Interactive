@@ -72,11 +72,37 @@ def _apply_fp8(model: nn.Module, cfg: DictConfig) -> nn.Module:
     return model
 
 
-def create_auto_segmenter(cfg: DictConfig, device: str):
-    """Create the SurgNetXL auto-segmentation backend if configured.
+def autoseg_options(cfg: DictConfig) -> list:
+    """``[(key, label), ...]`` for every auto-label model, in config order.
 
-    Returns ``None`` when ``autoseg_weights`` is not set in config.
+    ``surgnet`` is always offered; each entry of ``autoseg_sam31_models`` adds a
+    SAM 3.1 text-prompt labeller (``{key: {label, weights, prompts?}}``).
     """
+    options = [('surgnet', 'SurgNetXL')]
+    for key, spec in (cfg.get('autoseg_sam31_models') or {}).items():
+        options.append((str(key), str((spec or {}).get('label') or key)))
+    return options
+
+
+def create_auto_segmenter(cfg: DictConfig, device: str, backend: Optional[str] = None):
+    """Create the auto-segmentation (auto-label) backend.
+
+    ``backend`` (default ``cfg.autoseg_backend``, else ``'surgnet'``):
+
+    - ``'surgnet'``: SurgNetXL 8-class seg head (``autoseg_weights``).
+    - any key of ``autoseg_sam31_models``: SAM 3.1 detector with that entry's
+      checkpoint, grounded with one text prompt per ATLAS class.
+
+    Returns ``None`` when the selected backend has no weights configured.
+    """
+    backend = backend or cfg.get('autoseg_backend') or 'surgnet'
+    sam31_models = cfg.get('autoseg_sam31_models') or {}
+    if backend in sam31_models:
+        return _create_sam31_text_segmenter(cfg, device, sam31_models[backend] or {})
+    if backend != 'surgnet':
+        keys = ', '.join(key for key, _ in autoseg_options(cfg))
+        raise ValueError(f"Unknown autoseg_backend '{backend}'. Expected one of: {keys}")
+
     weights = cfg.get('autoseg_weights')
     if not weights:
         return None
@@ -97,6 +123,31 @@ def create_auto_segmenter(cfg: DictConfig, device: str):
         torch_compile_mode=cfg.get('torch_compile_mode', 'max-autotune-no-cudagraphs'),
         fp8=cfg.get('fp8', False),
     )
+
+
+def _create_sam31_text_segmenter(cfg: DictConfig, device: str, spec):
+    weights = spec.get('weights')
+    if not weights:
+        return None
+    from gui.backends.sam31_text_seg import (DEFAULT_FALLBACK_IDS, DEFAULT_PROMPTS,
+                                             Sam31TextSegBackend)
+    prompts = spec.get('prompts') or cfg.get('autoseg_sam31_prompts') or DEFAULT_PROMPTS
+    prompts = {int(k): str(v) for k, v in dict(prompts).items()}
+    num_objects = cfg.get('num_objects')
+    if num_objects is not None:
+        bad = [k for k in prompts if not 1 <= k <= int(num_objects)]
+        if bad:
+            raise ValueError(f'autoseg_sam31_prompts ids {bad} are outside 1..{num_objects}')
+    fallback = cfg.get('autoseg_sam31_fallback')
+    seg = Sam31TextSegBackend(
+        weights, device,
+        prompts=prompts,
+        fallback_ids=DEFAULT_FALLBACK_IDS if fallback is None else list(fallback),
+        threshold=float(spec.get('threshold') or cfg.get('autoseg_sam31_threshold', 0.5)),
+    )
+    if spec.get('label'):
+        seg.name = str(spec['label'])
+    return seg
 
 
 def create_backends(
@@ -130,12 +181,22 @@ def create_backends(
         return _create_sam2(cfg, device, image_dir, shared_model)
     elif backend_name == 'sam3':
         return _create_sam3(cfg, device, image_dir, shared_model)
+    elif backend_name == 'surgslot_sam3':
+        from gui.backends.surgslot_backend import (
+            SurgslotPropagationBackend, SurgslotClickBackend)
+        propagation = SurgslotPropagationBackend(cfg, device, image_dir)
+        try:
+            click = SurgslotClickBackend(propagation._tracker, device)
+        except Exception:
+            propagation.close()
+            raise
+        return propagation, click
     elif backend_name == 'sam31':
         return _create_sam31(cfg, device, image_dir, shared_model)
     else:
         raise ValueError(
             f"Unknown backend '{backend_name}'. "
-            f"Expected one of: cutie, sam2, sam3, sam31"
+            f"Expected one of: cutie, sam2, sam3, sam31, surgslot_sam3"
         )
 
 

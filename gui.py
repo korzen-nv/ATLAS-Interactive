@@ -73,6 +73,15 @@ def get_arguments():
     In any case, if a "masks" folder exists in the workspace, we will use that to initialize the mask
     That way, you can continue annotation from an interrupted run as long as the same workspace is used.
     """
+    parser.add_argument('--backend', choices=['cutie', 'sam2', 'sam3', 'sam31', 'surgslot_sam3'],
+                        default=None, help='segmentation/propagation backend')
+    parser.add_argument('--surgslot-repo', default=None, help='local SurgSLOT source checkout')
+    parser.add_argument('--surgslot-weights', default=None, help='SurgSLOT SAM3 checkpoint override')
+    parser.add_argument('--sam31-weights', default=None,
+                        help='SAM 3.1 checkpoint override for --backend sam31')
+    parser.add_argument('--autoseg-backend', default=None,
+                        help='auto-label model for Auto-segment (A): surgnet or a key of '
+                             'autoseg_sam31_models (e.g. surgical_sam, vish_sam31)')
     parser.add_argument('--images', help='Folders containing input images.', default=None)
     parser.add_argument('--video', help='Video file readable by OpenCV.', default=None)
     parser.add_argument('--workspace',
@@ -169,6 +178,12 @@ if __name__ in "__main__":
 
     # merge arguments into config
     args = vars(args)
+    for key in ('backend', 'surgslot_repo', 'surgslot_weights', 'autoseg_backend',
+                'sam31_weights'):
+        value = args.pop(key, None)
+        if value is not None:
+            with open_dict(cfg):
+                cfg[key] = value
     # --no-gl flag overrides use_gl_canvas config
     if args.pop('no_gl', False):
         with open_dict(cfg):

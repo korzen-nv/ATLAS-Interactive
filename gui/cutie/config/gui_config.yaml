@@ -12,8 +12,14 @@ image_endpoint: images
 mask_endpoint: masks
 vis_endpoint: vis
 
-# Backend selection: cutie | sam2 | sam3 | sam31
+# Backend selection: cutie | sam2 | sam3 | sam31 | surgslot_sam3
 backend: cutie
+
+# Optional SurgSLOT SAM3 checkout (root or surgslot-sam3 subdirectory).
+# Uses the release builder and its semantic/long-term-memory defaults.
+surgslot_repo: null
+surgslot_weights: null  # default: <surgslot_repo>/surgslot-sam3/checkpoints/surgslot-sam3_iSurg.pt
+surgslot_image_size: 672
 
 amp: True
 
@@ -48,6 +54,8 @@ sam3_bpe_path: null
 # SAM 3.1 config (only used when backend: sam31)
 #sam31_weights: gui/weights/sam31_fulltune_epoch_30.pt
 sam31_weights: gui/weights/vish_sam31_v2.pt
+# Surgical SAM 3.1 (joint grouped v2, multiplex) — click + propagate with backend: sam31
+#sam31_weights: /media/pkorzeniowsk/DEV/Projects_2/surgical-sam/checkpoints/joint_grouped_sam31_v2_best_multiplex.pt
 # LoRA fine-tune weights for surgical segmentation (set to null to disable)
 sam31_lora_weights: null
 #sam31_lora_weights: gui/weights/sam31_lora_cholecystectomy.pt
@@ -70,6 +78,51 @@ autoseg_class_map:
   5: 6    # Connective T. → Connective tissue
   6: 20   # Instruments   → Other instrument
   7: 10   # Other Anatomy → Other tissue A
+
+# Auto-label model for Auto-segment (A); switchable at runtime in the GUI.
+#   surgnet — SurgNetXL 8-class seg head above (autoseg_weights)
+#   or any key of autoseg_sam31_models below
+autoseg_backend: surgnet
+# SAM 3.1 text-prompt auto-labellers (one GUI dropdown entry each).  The
+# checkpoint must include the detector (multiplex or image layout).  Optional
+# per-model keys: prompts, threshold (default to the shared settings below).
+autoseg_sam31_models:
+  surgical_sam:
+    label: Surgical-SAM 3.1
+    weights: /media/pkorzeniowsk/DEV/Projects_2/surgical-sam/checkpoints/joint_grouped_sam31_v2_best_multiplex.pt
+  vish_sam31:
+    label: SAM 3.1 vish v2
+    weights: gui/weights/vish_sam31_v2.pt
+autoseg_sam31_threshold: 0.5   # detection confidence threshold
+# ATLAS object id → text concept (Surgical SAM 3.1 schema_concepts).
+autoseg_sam31_prompts:
+  1: abdominal wall
+  2: liver
+  3: liver ligament
+  4: gastrointestinal tract
+  6: connective tissue
+  9: fat
+  12: gallbladder
+  14: cystic plate
+  15: cystic duct
+  16: cystic artery
+  20: surgical instrument
+  21: hook
+  22: grasper
+  23: scissors
+  25: clipper
+# Generic classes that only fill pixels no specific class claimed.
+autoseg_sam31_fallback: [20]
+
+# Newly exposed tissue during propagation (e.g. rotating the gallbladder): when the
+# unlabelled area grows, run the selected auto-label model and label the new regions.
+# Unlabelled pixels are allowed, so only *growth* over the baseline triggers it.
+new_tissue_detect: false
+new_tissue_mode: review       # review = pause at the frame | accept = add to memory, continue
+new_tissue_growth: 0.03       # unlabelled-area increase (fraction of frame) that triggers
+new_tissue_persist: 3         # ... sustained for this many consecutive frames
+new_tissue_cooldown: 15       # frames to stay quiet after each detector run
+new_tissue_min_area: 0.002    # ignore new regions smaller than this (fraction of frame)
 
 # Change point detection (SurgeNetXL embeddings) — press 'H' to detect
 change_detect_subsample: 1    # process every Nth frame (increase for speed)

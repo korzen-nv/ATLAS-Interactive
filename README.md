@@ -58,6 +58,12 @@ This automatically downloads the model weights from huggingface into the `gui/we
 
 Alternatively, simply run `python gui.py` with no arguments — a dialog will let you pick a video file or an image folder to label.
 
+### SurgSLOT SAM3
+
+Use `--backend surgslot_sam3 --surgslot-repo /path/to/SurgSLOT` for the local
+SurgSLOT SAM3 tracker and checkpoint. It supports visual clicks and forward/backward
+propagation with semantic long-term tracking. See [SurgSLOT setup and usage](SAM.md#surgslot-sam3).
+
 ### Desktop editing and source selection
 
 Start with `uv run gui.py` to choose a source, or keep using `--video`, `--images`,

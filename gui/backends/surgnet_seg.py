@@ -54,6 +54,8 @@ _preprocess = transforms.Compose([
 class SurgNetSegBackend:
     """Wraps the SurgNetXL 8-class seg head for single-frame inference."""
 
+    name = 'SurgNetXL'
+
     def __init__(
         self,
         checkpoint: str,

@@ -21,13 +21,14 @@ from torchvision.transforms.functional import to_tensor
 import numpy as np
 from omegaconf import DictConfig, open_dict
 
-from gui.backends.factory import create_auto_segmenter, create_backends
+from gui.backends.factory import autoseg_options, create_auto_segmenter, create_backends
 
 from gui.interaction import *
 from gui.interactive_utils import *
 from gui.resource_manager import ResourceManager, resolve_workspace
 from gui.history_logger import HistoryLogger
 from gui.editing import manual_edit, protect_locked_pixels, propagation_session
+from gui.new_tissue import NewTissueTrigger, merge_new_regions
 from gui.gui import GUI
 from gui.reader import PropagationPrefetcher, PropagationReader, get_data_loader
 from gui.change_detector import detect_change_points
@@ -134,6 +135,10 @@ class MainController():
         self._status_callback('Loading segmentation backends...')
         self.initialize_networks()
         self.processor = self._propagation
+        self.new_tissue_enabled: bool = bool(cfg.get('new_tissue_detect', False))
+        self.new_tissue_mode: str = cfg.get('new_tissue_mode', 'review')
+        if self.new_tissue_mode not in ('review', 'accept'):
+            raise ValueError("new_tissue_mode must be 'review' or 'accept'")
         self.gui = GUI(self, self.cfg)
         display_skip = self.cfg.get('display_skip', None)
         if display_skip is not None:
@@ -330,7 +335,8 @@ class MainController():
         close_backend = getattr(getattr(self, '_propagation', None), 'close', None)
         if callable(close_backend):
             close_backend()
-        for name in ('processor', '_propagation', 'click_ctrl', '_auto_seg', 'torch_rt',
+        for name in ('processor', '_propagation', 'click_ctrl', '_auto_seg', '_text_seg',
+                     'torch_rt',
                      'interaction', 'interacted_prob', 'curr_prob', 'curr_image_torch'):
             setattr(self, name, None)
         if hasattr(self, '_undo_stack'):
@@ -456,6 +462,7 @@ class MainController():
                     class_weights=self.class_power_weights.clone(),
                     power_mode=self.class_power_mode,
                     fill_gaps=self.fill_gaps, crf_enabled=self.crf_enabled,
+                    new_tissue=self.new_tissue_enabled, new_tissue_mode=self.new_tissue_mode,
                     save_soft_mask=self.save_soft_mask, brush_size=self.brush_size,
                     inject_every=self.gui.perm_inject_every.value(),
                     sensitivity=self.gui.change_sensitivity.value())
@@ -487,6 +494,9 @@ class MainController():
                  else self.gui.power_mode_exponent)
         radio.setChecked(True)
         self.gui.fill_gaps_checkbox.setChecked(settings['fill_gaps'])
+        self.gui.new_tissue_checkbox.setChecked(settings['new_tissue'])
+        self.gui.new_tissue_mode_combo.setCurrentIndex(
+            self.gui.new_tissue_mode_combo.findData(settings['new_tissue_mode']))
         self.gui.crf_checkbox.setChecked(settings['crf_enabled'])
         self.gui.save_soft_mask_checkbox.setChecked(settings['save_soft_mask'])
         self.show_current_frame()
@@ -594,6 +604,9 @@ class MainController():
             torch_rt=self.torch_rt,
         )
         self._auto_seg = None  # lazy-loaded on first use
+        self._text_seg = None  # (key, model) SAM 3.1 text model when surgnet is selected
+        self.autoseg_backend = (getattr(self, 'autoseg_backend', None)
+                                or self.cfg.get('autoseg_backend') or 'surgnet')
 
     def hit_number_key(self, number: int):
         if number == self.curr_object:
@@ -1139,6 +1152,11 @@ class MainController():
             self.convert_current_image_mask_torch()
 
             self.gui.text(f'Propagation started at t={self.curr_ti}.')
+            if getattr(self, '_new_tissue_review_ti', None) == self.curr_ti:
+                # Resuming from a reviewed new-tissue frame: drop working memory that
+                # holds the new tissue as unlabelled (see the auto-accept path below).
+                self.processor.clear_non_permanent_memory()
+            self._new_tissue_review_ti = None
             self.processor.clear_sensory_memory()
             if hasattr(self.processor, 'set_propagation_direction'):
                 self.processor.set_propagation_direction(
@@ -1155,6 +1173,22 @@ class MainController():
             self.reset_this_interaction()
             # override this for #41
             self.show_current_frame(fast=True, invalid_soft_mask=True)
+
+            # newly exposed tissue -> auto-label it (see gui/new_tissue.py)
+            _nt = _nt_seg = None
+            _nt_review = None   # (ti, merged mask) awaiting user review
+            _nt_event = None    # (ti, merged mask) found in the frame just processed
+            _nt_filled = []     # frames auto-accepted during this run
+            if self.new_tissue_enabled:
+                _nt_seg = self._new_tissue_model()
+                if _nt_seg is not None:
+                    _nt = NewTissueTrigger(
+                        growth=float(self.cfg.get('new_tissue_growth', 0.03)),
+                        persist=int(self.cfg.get('new_tissue_persist', 3)),
+                        cooldown=int(self.cfg.get('new_tissue_cooldown', 15)))
+                    _nt.reset(self.curr_mask)
+                    _nt_min_px = max(1, int(float(self.cfg.get('new_tissue_min_area', 0.002))
+                                            * self.curr_mask.size))
 
             self.propagating = True
             self.gui.clear_all_mem_button.setEnabled(False)
@@ -1190,7 +1224,7 @@ class MainController():
 
             def _process_pending(force_preview: bool = False):
                 """Process the previous frame's results (runs while GPU computes next frame)."""
-                nonlocal _prop_frames, _last_ui_pump
+                nonlocal _prop_frames, _last_ui_pump, _nt_event
                 with prop_prof.section('pending_total'):
                     self.curr_ti = _pending_ti
                     self.curr_image_np = _pending_image_np
@@ -1202,6 +1236,21 @@ class MainController():
                     if self.fill_gaps:
                         with prop_prof.section('pending_fill_gaps'):
                             self.curr_mask = self.fill_mask_gaps(self.curr_mask)
+
+                    if _nt is not None and _nt.update(self.curr_mask):
+                        with prop_prof.section('pending_new_tissue'):
+                            proposal = np.asarray(_nt_seg.segment(self.curr_image_np))
+                            proposal = np.where(proposal <= self.num_objects, proposal, 0)
+                            merged, added = merge_new_regions(self.curr_mask, proposal,
+                                                              _nt_min_px)
+                        if added:
+                            _nt_event = (self.curr_ti, merged)
+                            if self.new_tissue_mode == 'accept':
+                                self.curr_mask = merged
+                                self.curr_prob = index_numpy_to_one_hot_torch(
+                                    merged, self.num_objects + 1).to(self.curr_prob.device,
+                                                                      self.curr_prob.dtype)
+                        _nt.rebase(self.curr_mask)
 
                     with prop_prof.section('pending_save_mask'):
                         self.save_current_mask()
@@ -1270,6 +1319,34 @@ class MainController():
                     _process_pending()
                     self.curr_ti = _saved_ti  # restore so propagate_fn advances correctly
 
+                    if _nt_event is not None:
+                        _nt_ti, _nt_mask = _nt_event
+                        _nt_event = None
+                        if self.new_tissue_mode == 'accept':
+                            # Re-anchor on the filled frame, then redo the frame that was
+                            # already dispatched so it sees the new regions in memory.
+                            # Working memory is cleared first: the lead-up frames (and the
+                            # dispatched frame) hold the new tissue as unlabelled and
+                            # otherwise outvote the single anchor (measured on CUTIE: 20% of
+                            # a fill survived the next frame without clearing, 75% with).
+                            with prop_prof.section('new_tissue_reanchor'):
+                                self.processor.clear_non_permanent_memory()
+                                self.processor.step(_pending_image_torch,
+                                                    self.curr_prob[1:],
+                                                    idx_mask=False,
+                                                    frame_idx=_nt_ti)
+                                curr_prob = self.processor.step(curr_image_torch,
+                                                                frame_idx=curr_ti)
+                                if self.crf_enabled and _crf_available():
+                                    curr_prob = _apply_crf(curr_image_np, curr_prob)
+                            _nt_filled.append(_nt_ti)
+                        else:
+                            # Pause for review; the dispatched frame is discarded.
+                            _nt_review = (_nt_ti, _nt_mask)
+                            _pending_prob = None
+                            self.propagating = False
+                            break
+
                 # Stash current frame's results for next iteration
                 _pending_prob = curr_prob
                 _pending_ti = curr_ti
@@ -1282,6 +1359,12 @@ class MainController():
             # Process the last pending frame
             if _pending_prob is not None:
                 _process_pending(force_preview=True)
+                if _nt_event is not None:  # fired on the final frame: nothing left to redo
+                    if self.new_tissue_mode == 'accept':
+                        _nt_filled.append(_nt_event[0])
+                    else:
+                        _nt_review = _nt_event
+                    _nt_event = None
 
             if self._propagation_preview_state is not None:
                 with prop_prof.section('pending_display_frame'):
@@ -1322,6 +1405,11 @@ class MainController():
             self.on_pause()
             self.on_slider_update()
             self.gui.process_events()
+            if _nt_filled:
+                self.history.log('new_tissue_accepted', frames=_nt_filled)
+                self.gui.text(f'Labelled newly exposed tissue on frames {_nt_filled}.')
+            if _nt_review is not None:
+                self._show_new_tissue_suggestion(*_nt_review)
             if _auto_paused:
                 from PySide6.QtWidgets import QApplication
                 self.gui.text('Auto-paused propagation.')
@@ -1457,16 +1545,18 @@ class MainController():
         self.gui.text(f'Done — injected {injected} frames to permanent memory.')
 
     def on_play_video_timer(self):
-        self.curr_ti += 1
-        if self.curr_ti > self.T - 1:
-            self.curr_ti = 0
-        self.gui.tl_slider.setValue(self.curr_ti)
+        self._advance_playback(1)
 
     def on_play_video_timer_x4(self):
-        self.curr_ti += 10
-        if self.curr_ti > self.T - 1:
-            self.curr_ti = 0
-        self.gui.tl_slider.setValue(self.curr_ti)
+        self._advance_playback(10)
+
+    def _advance_playback(self, step: int):
+        # Don't touch curr_ti here: on_slider_update saves the current (possibly dirty)
+        # mask under curr_ti before switching, so it must still point at the old frame.
+        next_ti = self.curr_ti + step
+        if next_ti > self.T - 1:
+            next_ti = 0
+        self.gui.tl_slider.setValue(next_ti)
 
     def on_export_visualization(self):
         # NOTE: Save visualization at the end of propagation
@@ -1955,19 +2045,103 @@ class MainController():
         except FileNotFoundError:
             self.gui.text(f'{file_name} not found.')
 
+    def on_autoseg_backend_changed(self, backend: str):
+        """Switch the auto-label model; the old one is released, the new one lazy-loads."""
+        if not backend or backend == self.autoseg_backend:
+            return
+        self.autoseg_backend = backend
+        self._auto_seg = None
+        # A text-prompt model already loaded for this key becomes the auto-label model.
+        text_seg = getattr(self, '_text_seg', None)
+        if text_seg is not None and text_seg[0] == backend:
+            self._auto_seg = text_seg[1]
+        self._text_seg = None
+        if self.device == 'cuda':
+            torch.cuda.empty_cache()
+        self.gui.text(f'Auto-label model: {backend} (loads on next Auto-segment).')
+
+    def _new_tissue_model(self):
+        """The selected auto-label model, loaded before propagation starts."""
+        if self._auto_seg is None:
+            self._auto_seg = self._load_auto_segmenter(self.autoseg_backend)
+            if self._auto_seg is None:
+                self.gui.text('New-tissue detection disabled for this run: '
+                              'auto-label model unavailable.')
+        return self._auto_seg
+
+    def _show_new_tissue_suggestion(self, ti: int, merged: np.ndarray):
+        """Stop at ``ti`` with the auto-labelled new tissue applied (undoable)."""
+        if self.gui.tl_slider.value() != ti:
+            self.gui.tl_slider.setValue(ti)  # loads frame ti
+        self._snapshot_mask()
+        self.curr_mask = merged
+        self.curr_prob = index_numpy_to_one_hot_torch(merged, self.num_objects + 1).to(
+            self.device)
+        self.save_current_mask()
+        self.show_current_frame()
+        self.history.log('new_tissue_review', frame=ti)
+        self._new_tissue_review_ti = ti
+        self.gui.text(f'New tissue on frame {ti}: auto-labels added. Review/edit (Ctrl+Z to '
+                      f'undo), then propagate again to continue from here.')
+        from PySide6.QtWidgets import QApplication
+        QApplication.beep()
+
+    def on_new_tissue_toggle(self):
+        self.new_tissue_enabled = self.gui.new_tissue_checkbox.isChecked()
+        self.gui.new_tissue_mode_combo.setEnabled(self.new_tissue_enabled)
+        self.gui.text(f'Detect new tissue: {"ON" if self.new_tissue_enabled else "OFF"} '
+                      f'(auto-label model: {self.autoseg_backend})')
+
+    def on_new_tissue_mode_changed(self, mode: str):
+        self.new_tissue_mode = mode
+        self.gui.text('New tissue: ' + ('auto-accept and keep propagating' if mode == 'accept'
+                                        else 'pause for review'))
+
+    def _load_auto_segmenter(self, backend: str):
+        """Load an auto-seg model, reporting failures in the status bar. None on failure."""
+        self.gui.text(f'Loading auto-label model ({backend})...')
+        self.gui.process_events()
+        try:
+            model = create_auto_segmenter(self.cfg, self.device, backend)
+        except Exception as exc:  # bad weights/config should not kill the session
+            log.exception('Auto-seg model failed to load')
+            self.gui.text(f'Auto-seg model failed to load: {exc}')
+            return None
+        if model is None:
+            key = ('autoseg_weights' if backend == 'surgnet' else
+                   f'autoseg_sam31_models.{backend}.weights')
+            self.gui.text(f'Auto-seg not configured (set {key} in config).')
+        return model
+
+    def _text_segmenter(self):
+        """SAM 3.1 text model for free-form prompts when the backend has none.
+
+        Uses the selected auto-label model if it is a SAM 3.1 entry, otherwise the
+        first configured one (cached separately so the selection is unchanged).
+        """
+        sam_keys = [key for key, _ in autoseg_options(self.cfg) if key != 'surgnet']
+        if not sam_keys:
+            return None
+        if self.autoseg_backend in sam_keys:
+            if self._auto_seg is None:
+                self._auto_seg = self._load_auto_segmenter(self.autoseg_backend)
+            return self._auto_seg
+        text_seg = getattr(self, '_text_seg', None)
+        if text_seg is None or text_seg[0] != sam_keys[0]:
+            model = self._load_auto_segmenter(sam_keys[0])
+            self._text_seg = (sam_keys[0], model) if model is not None else None
+        return self._text_seg[1] if self._text_seg is not None else None
+
     @manual_edit()
     def on_auto_segment(self):
-        """Run SurgNetXL auto-segmentation on the current frame."""
+        """Auto-label the current frame with the selected auto-seg model."""
         if self.propagating:
             return
 
         # Lazy-load the auto-seg model on first use
         if self._auto_seg is None:
-            self.gui.text('Loading SurgNetXL seg head...')
-            self.gui.process_events()
-            self._auto_seg = create_auto_segmenter(self.cfg, self.device)
+            self._auto_seg = self._load_auto_segmenter(self.autoseg_backend)
             if self._auto_seg is None:
-                self.gui.text('Auto-seg not configured (set autoseg_weights in config).')
                 return
 
         self.gui.text(f'Auto-segmenting frame {self.curr_ti}...')
@@ -1993,11 +2167,16 @@ class MainController():
 
         self.save_current_mask()
         self.show_current_frame()
-        self.gui.text(f'Auto-segmented frame {self.curr_ti}.')
+        self.gui.text(f'Auto-segmented frame {self.curr_ti} '
+                      f'({getattr(self._auto_seg, "name", self.autoseg_backend)}).')
 
     @manual_edit(targeted=True)
     def on_text_prompt(self, text: str):
-        """Segment the current frame using a text prompt (SAM 3 VG pipeline)."""
+        """Segment the current frame using a text prompt.
+
+        Uses the propagation backend's own grounding model when it has one
+        (SAM 3); otherwise a SAM 3.1 text auto-label model.
+        """
         if self.propagating:
             return
         text = text.strip()
@@ -2005,7 +2184,7 @@ class MainController():
             return
 
         if not getattr(self._propagation, 'supports_text_prompts', False):
-            self.gui.text('Text prompts not supported by this backend.')
+            self._text_prompt_with_autoseg(text)
             return
 
         self.gui.text(f'Text prompt "{text}" on frame {self.curr_ti}, object {self.curr_object}...')
@@ -2028,6 +2207,37 @@ class MainController():
         self.show_current_frame()
         self.gui.text_prompt_input.clear()
         self.gui.text(f'Text prompt "{text}" applied to object {self.curr_object}.')
+
+    def _text_prompt_with_autoseg(self, text: str):
+        seg = self._text_segmenter()
+        if seg is None:
+            self.gui.text('Text prompts need a SAM 3.1 model: add one to autoseg_sam31_models '
+                          'or use backend sam3.')
+            return
+        self.gui.text(f'Text prompt "{text}" on frame {self.curr_ti}, object {self.curr_object} '
+                      f'({getattr(seg, "name", "SAM 3.1")})...')
+        self.gui.process_events()
+        try:
+            hit = seg.segment_prompt(self.curr_image_np, text)
+        except Exception as e:
+            log.exception('Text prompt failed')
+            self.gui.text(f'Text prompt failed: {e}')
+            return
+        if not hit.any():
+            self.gui.text(f'No region matched "{text}" on frame {self.curr_ti}.')
+            return
+
+        self._snapshot_mask()
+        mask = self.curr_mask.copy()
+        mask[mask == self.curr_object] = 0  # the prompt replaces this object's region
+        mask[hit] = self.curr_object
+        self.curr_mask = mask
+        self.curr_prob = index_numpy_to_one_hot_torch(mask, self.num_objects + 1).to(self.device)
+        self.save_current_mask()
+        self.show_current_frame()
+        self.gui.text_prompt_input.clear()
+        self.gui.text(f'Text prompt "{text}" applied to object {self.curr_object} '
+                      f'({getattr(seg, "name", "SAM 3.1")}).')
 
     # -- Global memory (cross-video exemplars) ----------------------------------
 
@@ -2444,22 +2654,6 @@ class MainController():
             mask[fill] = obj_id
             bg_mask[fill] = False
         return mask
-
-    def on_mouse_motion_xy(self, x: int, y: int):
-        self.last_ex, self.last_ey = x, y
-
-        # Check if polygon is being drawn and at least one point exists
-        if self.polygon_points:
-            # Check distance to first point
-            first_pt = self.polygon_points[0]
-            dist = ((x - first_pt[0])**2 + (y - first_pt[1])**2)**0.5
-            was_hovering = self.hover_first_point
-            self.hover_first_point = dist <= self.hover_threshold
-
-            # If hover state changed, update the canvas
-            if self.hover_first_point != was_hovering:
-                self.compose_polygon_overlay()
-                self.update_canvas()
 
     def on_toggle_vis_mode(self):
         if self.vis_mode == 'davis':

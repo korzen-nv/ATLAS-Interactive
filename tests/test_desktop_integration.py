@@ -230,7 +230,7 @@ class DesktopIntegrationTest(unittest.TestCase):
         self.c.permanent_memory_frames.add(1)
         self.c.change_markers.add(2)
         self.c.global_power_weight = 1.5
-        for backend in ('sam2', 'sam3', 'sam31', 'cutie'):
+        for backend in ('sam2', 'sam3', 'sam31', 'cutie', 'surgslot_sam3'):
             with open_dict(self.c.cfg): self.c.cfg.backend = backend
             self.assertTrue(self.c.switch_source({'images': str(self.root / 'second')}))
             self.assertEqual((self.c.h, self.c.w, self.c.T), (64, 80, 2))

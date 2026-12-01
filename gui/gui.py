@@ -14,6 +14,7 @@ from PySide6.QtGui import (QKeySequence, QShortcut, QTextCursor, QImage, QPixmap
                             QColor, QPolygonF)
 from PySide6.QtCore import Qt, QTimer, QSize, QKeyCombination, QPointF
 
+from gui.backends.factory import autoseg_options
 from gui.cutie.utils.palette import custom_palette_np, custom_names
 from gui.gui_utils import *
 from gui.ritm import controller
@@ -231,6 +232,26 @@ class GUI(QWidget):
         )
         self.fill_gaps_checkbox.stateChanged.connect(controller.on_fill_gaps_toggle)
 
+        # newly exposed tissue -> auto-label during propagation
+        self.new_tissue_checkbox = QCheckBox('Detect new tissue')
+        self.new_tissue_checkbox.setChecked(controller.new_tissue_enabled)
+        self.new_tissue_checkbox.setToolTip(
+            'During propagation, when the unlabelled area grows (e.g. tissue exposed by a large '
+            'motion), run the selected auto-label model and label it')
+        self.new_tissue_checkbox.stateChanged.connect(controller.on_new_tissue_toggle)
+        self.new_tissue_mode_combo = QComboBox()
+        self.new_tissue_mode_combo.addItem('Pause for review', 'review')
+        self.new_tissue_mode_combo.addItem('Auto-accept', 'accept')
+        self.new_tissue_mode_combo.setCurrentIndex(
+            max(self.new_tissue_mode_combo.findData(controller.new_tissue_mode), 0))
+        self.new_tissue_mode_combo.setEnabled(controller.new_tissue_enabled)
+        self.new_tissue_mode_combo.setToolTip(
+            'Pause for review: stop at the frame with the new labels applied.\n'
+            'Auto-accept: add them to memory and keep propagating.')
+        self.new_tissue_mode_combo.currentIndexChanged.connect(
+            lambda _: controller.on_new_tissue_mode_changed(
+                self.new_tissue_mode_combo.currentData()))
+
         # CRF refinement toggle
         self.crf_checkbox = QCheckBox('CRF refine')
         self.crf_checkbox.setChecked(False)
@@ -398,9 +419,17 @@ class GUI(QWidget):
         self.import_layer_button = QPushButton('Import layer')
         self.import_layer_button.clicked.connect(controller.on_import_layer)
 
-        # auto-segment (SurgNetXL)
+        # auto-segment / auto-label model
         self.auto_seg_button = QPushButton('Auto-segment (A)')
         self.auto_seg_button.clicked.connect(controller.on_auto_segment)
+        self.auto_seg_combo = QComboBox()
+        self.auto_seg_combo.setToolTip('Auto-label model used by Auto-segment (A)')
+        for key, label in autoseg_options(cfg):
+            self.auto_seg_combo.addItem(label, key)
+        initial = self.auto_seg_combo.findData(controller.autoseg_backend)
+        self.auto_seg_combo.setCurrentIndex(max(initial, 0))
+        self.auto_seg_combo.currentIndexChanged.connect(
+            lambda _: controller.on_autoseg_backend_changed(self.auto_seg_combo.currentData()))
 
         # text prompt (SAM 3)
         self.text_prompt_input = QLineEdit()
@@ -552,7 +581,12 @@ class GUI(QWidget):
         import_area.addWidget(self.import_mask_button)
         import_area.addWidget(self.import_layer_button)
         import_area.addWidget(self.auto_seg_button)
+        import_area.addWidget(self.auto_seg_combo)
         right_area.addLayout(import_area)
+        new_tissue_area = QHBoxLayout()
+        new_tissue_area.addWidget(self.new_tissue_checkbox)
+        new_tissue_area.addWidget(self.new_tissue_mode_combo)
+        right_area.addLayout(new_tissue_area)
         text_prompt_area = QHBoxLayout()
         text_prompt_area.addWidget(self.text_prompt_input)
         text_prompt_area.addWidget(self.text_prompt_button)

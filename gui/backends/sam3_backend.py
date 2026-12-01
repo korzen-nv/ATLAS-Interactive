@@ -237,14 +237,34 @@ class Sam3PropagationBackend:
 
         binary_masks = self._to_binary_masks(mask, objects, idx_mask)
 
+        # Store as an index mask so replay (idx_mask=True) is always correct.
+        if idx_mask:
+            idx_store = mask.clone().cpu()
+        else:
+            idx_store = torch.zeros(mask.shape[-2:], dtype=torch.long)
+            for obj_id, bmask in binary_masks.items():
+                idx_store[bmask.cpu() > 0] = obj_id
+        anchor_data = (idx_store, list(objects))
+
+        # The tracker refuses new object ids once propagation has started.
+        # Reset tracking and replay earlier anchors so objects can be added
+        # at any frame (earlier anchors stay as conditioning frames).
+        known = set(self._state.get("obj_id_to_idx", ()))
+        if self._state.get("tracking_has_started") and set(binary_masks) - known:
+            self._tracker._reset_tracking_results(self._state)
+            for fi, (amask, aobjs) in sorted(self._all_anchors.items()):
+                if fi == self._curr_ti:
+                    continue
+                for obj_id, bmask in self._to_binary_masks(
+                        amask.to(self._device), aobjs, idx_mask=True).items():
+                    self._tracker.add_new_mask(self._state, fi, obj_id, bmask)
+
         for obj_id, bmask in binary_masks.items():
             self._tracker.add_new_mask(
                 self._state, self._curr_ti, obj_id, bmask,
             )
             self._object_ids.add(obj_id)
 
-        # Store for permanent / re-anchor
-        anchor_data = (mask.clone().cpu(), list(objects))
         self._all_anchors[self._curr_ti] = anchor_data
         if force_permanent:
             self._permanent_anchors[self._curr_ti] = anchor_data
@@ -292,10 +312,10 @@ class Sam3PropagationBackend:
             prob[0] = 1.0
             return prob
 
-        # video_res_masks: (num_objects, 1, H, W) bool
+        # video_res_masks: (num_objects, 1, H, W) logits — convert to probabilities
         mask_dict: Dict[int, torch.Tensor] = {}
         for i, oid in enumerate(obj_ids):
-            mask_dict[int(oid)] = video_res_masks[i].squeeze(0).float()
+            mask_dict[int(oid)] = torch.sigmoid(video_res_masks[i].squeeze(0).float())
         return self._binary_dict_to_prob(mask_dict)
 
     # -- Text prompt support ---------------------------------------------------

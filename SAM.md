@@ -1,5 +1,50 @@
 # SAM Integration — `feature/sam` Branch Summary
 
+## SurgSLOT SAM3
+
+Select `surgslot_sam3` to use the local SurgSLOT checkout's released SAM3 visual
+tracker. It is a full fine-tuned checkpoint with custom semantic and long-term-memory
+code, rather than a LoRA file for the ordinary SAM3 backend.
+
+```bash
+cd /media/pkorzeniowsk/DEV/atlas/ATLAS-Interactive-Worktrees/merge-upstream-main
+/media/pkorzeniowsk/DEV/atlas/ATLAS-Interactive/.venv/bin/python gui.py \
+  --backend surgslot_sam3 \
+  --surgslot-repo /media/pkorzeniowsk/DEV/Projects_2/SurgSLOT
+```
+
+This opens the source picker. Existing `--workspace`, `--video`, `--images`, and
+`--no-gl` flags also work. The root checkout or its `surgslot-sam3` subdirectory can
+be supplied. Weights default to `surgslot-sam3/checkpoints/surgslot-sam3_iSurg.pt`;
+use `--surgslot-weights /path/to/checkpoint.pt` to override them. No package replacement
+or modification of the SurgSLOT source/weights is required.
+
+Choose a class and click to segment it, or import a seed mask, then propagate forward
+or backward. Class IDs remain the app's 1–30 palette, including explicit background 30.
+Locks, editing/undo, mask versions, global-memory anchors, and source switching use the
+existing desktop interfaces. This visual tracker does not provide SAM3 text grounding.
+The separate **Auto-segment (A)** action still uses the configured SurgNetXL model.
+
+Configuration fields are `backend: surgslot_sam3`, `surgslot_repo`, optional
+`surgslot_weights`, and `surgslot_image_size` (default 672, a positive multiple of 14).
+CUDA is required. The release builder's semantic inference and long-term-memory defaults
+are retained; inference uses scoped BF16. The click adapter accounts for the released
+672px feature shapes and extra semantic decoder output without changing tracking.
+
+SurgSLOT and ordinary SAM3 share the Python package name `sam3`; select the backend when
+starting a fresh app process. Loading SurgSLOT after another SAM3 implementation is
+already imported produces an explicit restart message rather than replacing modules.
+
+Validation on the existing Linux/NVIDIA environment: all 69 tests pass; the real local
+checkpoint loads with zero missing inference keys (seven unused training text-feature
+keys are reported by its builder). Real checks cover click segmentation, sparse class
+IDs 2/30, forward/backward propagation, and a desktop source switch from 360×640 to
+480×640 with fresh weights and joined old workers. These are bounded runtime checks,
+not anatomical-quality or long-video qualification. Raw evidence is retained locally
+in `.validation/surgslot-{smoke,desktop,cli,all-tests}.log`.
+
+![SurgSLOT desktop runtime smoke test](figures/surgslot-runtime.png)
+
 ## Overview
 
 This branch introduces a **pluggable backend architecture** to ATLAS-Interactive, replacing the hard-coded CUTIE inference pipeline with a factory-based system that supports **CUTIE**, **SAM 2**, and **SAM 3** as interchangeable segmentation backends.

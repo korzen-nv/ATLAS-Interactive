@@ -94,6 +94,13 @@ class KeyValueMemoryStore:
         assert not self.save_selection or len(selection.shape) == 3
         assert as_permanent in ['no', 'first', 'all']
 
+        def _prepend_values(bucket_id: int) -> bool:
+            # Values must be placed on the same side as the keys (see add_as_permanent below).
+            # 'first' prepends whenever the bucket has no permanent part, which also happens
+            # after clear_permanent_memory() leaves non-permanent tokens behind.
+            return as_permanent == 'all' or (as_permanent == 'first'
+                                             and self.perm_end_pt[bucket_id] == 0)
+
         # add the value and create new buckets if necessary
         if supposed_bucket_id >= 0:
             enabled_buckets = [supposed_bucket_id]
@@ -103,11 +110,12 @@ class KeyValueMemoryStore:
                     assert obj in self.v
                     assert obj in self.v_t
                     assert obj in self.buckets[supposed_bucket_id]
-                    _add_last_dim(self.v, obj, value, prepend=(as_permanent == 'all'))
+                    prepend = _prepend_values(supposed_bucket_id)
+                    _add_last_dim(self.v, obj, value, prepend=prepend)
                     _add_token_major(self.v_t,
                                      obj,
                                      _transpose_value_token_major(value),
-                                     prepend=(as_permanent == 'all'))
+                                     prepend=prepend)
                 else:
                     assert obj not in self.v
                     self.v[obj] = value
@@ -119,16 +127,17 @@ class KeyValueMemoryStore:
             for obj, value in values.items():
                 assert len(value.shape) == 3
                 if obj in self.v:
-                    _add_last_dim(self.v, obj, value, prepend=(as_permanent == 'all'))
-                    _add_token_major(self.v_t,
-                                     obj,
-                                     _transpose_value_token_major(value),
-                                     prepend=(as_permanent == 'all'))
                     bucket_used = [
                         bucket_id for bucket_id, object_ids in self.buckets.items()
                         if obj in object_ids
                     ]
                     assert len(bucket_used) == 1  # each object should only be in one bucket
+                    prepend = _prepend_values(bucket_used[0])
+                    _add_last_dim(self.v, obj, value, prepend=prepend)
+                    _add_token_major(self.v_t,
+                                     obj,
+                                     _transpose_value_token_major(value),
+                                     prepend=prepend)
                     enabled_buckets.add(bucket_used[0])
                 else:
                     self.v[obj] = value
