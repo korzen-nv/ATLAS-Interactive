@@ -115,16 +115,21 @@ class Sam31PropagationBackend:
         *,
         shared_model=None,
         lora_weights: Optional[str] = None,
+        frame_cache_size: Optional[int] = None,
     ) -> None:
         if shared_model is not None:
             self._model = shared_model
         else:
             self._model = self._build_model(checkpoint, device,
                                             lora_weights=lora_weights)
+        # The standalone multiplex builder leaves the model in training mode.
+        # Match SAM's predictor wrapper so dropout cannot change replayed masks.
+        self._model.eval()
         self._patch_get_image_feature(self._model)
 
         self._device = device
         self._image_dir = image_dir
+        self._frame_cache_size = frame_cache_size
         self._num_objects = num_objects
 
         # Tracker inference state
@@ -315,12 +320,18 @@ class Sam31PropagationBackend:
             # frame metadata — load frames ourselves via SAM 3.1's io_utils.
             from sam3.model.io_utils import load_video_frames
 
-            images, video_height, video_width = load_video_frames(
-                video_path=self._image_dir,
-                image_size=self._model.image_size,
-                offload_video_to_cpu=True,
-                async_loading_frames=True,
-            )
+            if self._frame_cache_size is not None:
+                from gui.backends.lazy_frames import Sam31LazyFrames
+                images = Sam31LazyFrames(self._image_dir, self._model.image_size,
+                                         self._frame_cache_size)
+                video_height, video_width = images.video_height, images.video_width
+            else:
+                images, video_height, video_width = load_video_frames(
+                    video_path=self._image_dir,
+                    image_size=self._model.image_size,
+                    offload_video_to_cpu=True,
+                    async_loading_frames=True,
+                )
             self._state = self._model.init_state(
                 video_height=video_height,
                 video_width=video_width,
@@ -413,9 +424,7 @@ class Sam31PropagationBackend:
             objects = list(range(1, self._num_objects + 1))
 
         binary_masks = self._to_binary_masks(mask, objects, idx_mask)
-        if not binary_masks:
-            return self._binary_dict_to_prob({})
-
+        # Empty annotations are valid: they explicitly mark every tracked object absent.
         # Store as index mask for consistent replay
         if idx_mask:
             idx_mask_store = mask.clone().cpu()
@@ -440,6 +449,10 @@ class Sam31PropagationBackend:
         self._replay_anchors()
 
         self._invalidate_generator()
+        if not binary_masks:
+            result = torch.zeros(self._num_objects + 1, *mask.shape[-2:], device=self._device)
+            result[0] = 1
+            return result
         return self._binary_dict_to_prob(binary_masks)
 
     def _replay_anchors(self) -> None:
@@ -521,16 +534,18 @@ class Sam31PropagationBackend:
                 obj_ids = result[1]
                 video_res_masks = result[3]
 
-        except StopIteration:
-            log.warning(
-                "SAM 3.1 propagation generator exhausted at frame %d",
-                self._curr_ti,
-            )
-            prob = torch.zeros(
-                self._num_objects + 1, 1, 1, device=self._device,
-            )
-            prob[0] = 1.0
-            return prob
+        except StopIteration as exc:
+            raise RuntimeError(
+                f"SAM 3.1 tracker exhausted before requested frame {self._curr_ti}"
+            ) from exc
+
+        if (video_res_masks is None or video_res_masks.ndim != 4
+                or video_res_masks.shape[0] != len(obj_ids)
+                or video_res_masks.shape[1] != 1
+                or not torch.isfinite(video_res_masks).all()):
+            raise RuntimeError(f"Malformed SAM 3.1 output at frame {self._curr_ti}")
+        if not len(obj_ids):
+            raise RuntimeError(f"SAM 3.1 returned no tracked objects at frame {self._curr_ti}")
 
         # video_res_masks are logit scores — convert to soft probabilities
         mask_dict: Dict[int, torch.Tensor] = {}
@@ -752,7 +767,7 @@ class Sam31ClickBackend:
         mask_input = None
         if self._logits is not None:
             mask_input = self._logits
-        elif prev_mask is not None:
+        elif prev_mask is not None and torch.any(prev_mask > 0.5):
             mask_input = self._prev_mask_to_logits(prev_mask)
 
         masks, scores, logits = self._predictor.predict(

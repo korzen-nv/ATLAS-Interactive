@@ -155,3 +155,5 @@ dmypy.json
 .vscode/
 # Disposable integration fixtures, model runs and raw evidence
 /.validation/
+# Isolated annotation sessions and reference snapshots
+agent_runs/

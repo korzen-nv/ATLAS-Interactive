@@ -357,6 +357,7 @@ def _create_sam31(cfg, device, image_dir, shared_model):
         num_objects=cfg.num_objects,
         shared_model=shared_model,
         lora_weights=lora_weights,
+        frame_cache_size=cfg.get('sam31_frame_cache_size'),
     )
     click = Sam31ClickBackend(
         multiplex_model=propagation._model,
