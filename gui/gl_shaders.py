@@ -20,6 +20,7 @@ MODE_FROM_NAME = {
     'image': MODE_IMAGE,
     'mask': MODE_MASK,
     'davis': MODE_DAVIS,
+    'overlay+numbers': MODE_DAVIS,
     'fade': MODE_FADE,
     'light': MODE_LIGHT,
     'popup': MODE_POPUP,

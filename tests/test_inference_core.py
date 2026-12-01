@@ -235,3 +235,58 @@ class InferenceCoreSensoryInitTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class InferenceCoreAnnotationRegressionTest(unittest.TestCase):
+    def make_core(self, ids):
+        from unittest.mock import MagicMock
+        core = InferenceCore.__new__(InferenceCore)
+        core.object_manager = ObjectManager()
+        core.object_manager.add_new_objects(ids)
+        core.curr_ti = -1
+        core.flip_aug = False
+        core.max_internal_size = 0
+        core.torch_rt = None
+        core.last_mem_ti = 0
+        core.mem_every = 5
+        core.stagger_ti = set()
+        core.profiler = MagicMock()
+        core.image_feature_store = MagicMock()
+        feature = torch.zeros(1, 4, 1, 1)
+        core.image_feature_store.get_features.return_value = ([feature] * 3, feature)
+        key = torch.zeros(1, 8, 1, 1)
+        core.image_feature_store.get_key.return_value = (key, key[:, :1], key)
+        core._segment = MagicMock(return_value=torch.zeros(len(ids) + 1, 16, 16))
+        return core
+
+    def test_partial_subset_segments_missing_tracked_objects(self):
+        core = self.make_core([2, 1])
+        core._segment.return_value[1, 10, 10] = 1  # preserve unannotated object 2
+        annotation = torch.zeros(16, 16, dtype=torch.long)
+        annotation[3, 3] = 1
+        output = core.step(torch.zeros(3, 16, 16), annotation, objects=[1], end=True)
+        core._segment.assert_called_once()
+        mask = core.output_prob_to_mask(output)
+        self.assertEqual(int(mask[3, 3]), 1)
+        self.assertEqual(int(mask[10, 10]), 2)
+
+    def test_complete_annotation_with_new_objects_needs_no_segmentation(self):
+        core = self.make_core([2, 1])
+        annotation = torch.zeros(3, 16, 16)
+        for channel in range(3): annotation[channel, channel, channel] = 1
+        output = core.step(torch.zeros(3, 16, 16), annotation,
+                           objects=[1, 2, 3], idx_mask=False, end=True)
+        core._segment.assert_not_called()
+        mask = core.output_prob_to_mask(output)
+        self.assertEqual([int(mask[i, i]) for i in range(3)], [1, 2, 3])
+
+    def test_blank_seed_preserves_canvas_without_registering_objects(self):
+        for idx in (True, False):
+            with self.subTest(idx=idx):
+                core = self.make_core([])
+                annotation = torch.zeros((17, 23) if idx else (30, 17, 23))
+                output = core.step(torch.zeros(3, 17, 23), annotation,
+                                   objects=[] if idx else None, idx_mask=idx)
+                self.assertEqual(tuple(output.shape), (1, 17, 23))
+                self.assertTrue(torch.all(output == 1))
+                self.assertEqual(core.object_manager.num_obj, 0)
+                core.image_feature_store.get_features.assert_not_called()

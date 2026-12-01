@@ -70,3 +70,20 @@ Lower values of *r* give more frequent memory updates (better quality, more VRAM
 | Left/Right | Prev/next frame |
 | Shift+Left/Right | Jump 10 frames |
 | T | Toggle visualization mode |
+
+## Desktop additions
+
+- **Load new source...** opens another source after saving and draining outstanding
+  writes. Cancel preserves the session; propagation disables source switching.
+- The class panel's **Lock**, **Lock all**, and **Unlock all** protect manual edits.
+  Propagation can update locked classes. Locks reset for each source/session.
+- **overlay+numbers** adds outlined class IDs to components of at least 20 pixels.
+- **Ctrl+Z** removes an unfinished polygon's last point before undoing mask edits.
+- **P** toggles brush mode; **[ / ]** resize the brush. In brush mode, left paints and
+  right erases. Locked pixels remain protected even when editing another class.
+- **W** switches saved mask versions; locks do not restrict version navigation.
+
+Source switches reload model weights and reset interactions, undo, markers, analysis,
+and inference memory. Global memory on disk and application preferences remain.
+If initialization fails, the previous source reopens at its saved frame with reset
+inference memory. Workspace annotation actions append to `history.jsonl`.

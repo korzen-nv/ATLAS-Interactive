@@ -7,7 +7,7 @@ from typing import Literal
 
 import cv2
 # fix conflicts between qt5 and cv2
-os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH")
+os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
 
 from scipy.ndimage import binary_dilation
 
@@ -25,7 +25,9 @@ from gui.backends.factory import create_auto_segmenter, create_backends
 
 from gui.interaction import *
 from gui.interactive_utils import *
-from gui.resource_manager import ResourceManager
+from gui.resource_manager import ResourceManager, resolve_workspace
+from gui.history_logger import HistoryLogger
+from gui.editing import manual_edit, protect_locked_pixels, propagation_session
 from gui.gui import GUI
 from gui.reader import PropagationPrefetcher, PropagationReader, get_data_loader
 from gui.change_detector import detect_change_points
@@ -96,21 +98,17 @@ class _PropagationWallProfiler:
 
 class MainController():
 
-    def __init__(self, cfg: DictConfig) -> None:
+    def __init__(self, cfg: DictConfig, status_callback=None, resource_manager=None,
+                 start_frame=0) -> None:
         super().__init__()
-
         self.initialized = False
-
-        # setting up the workspace
-        if cfg["workspace"] is None:
-            if cfg["images"] is not None:
-                basename = path.basename(cfg["images"])
-            elif cfg["video"] is not None:
-                basename = path.basename(cfg["video"]) #[:-4]
-            else:
-                raise NotImplementedError('Either images, video, or workspace has to be specified')
-
-            cfg["workspace"] = path.join(cfg['workspace_root'], basename)
+        self._closed = False
+        self._session_token = object()
+        self._manual_base = None
+        self.locked_classes = set()
+        self._status_callback = status_callback or (lambda message: None)
+        self._status_callback('Preparing workspace...')
+        resolve_workspace(cfg)
 
         # reading arguments
         self.cfg = cfg
@@ -119,8 +117,11 @@ class MainController():
         self.amp = cfg['amp']
 
         # main components
-        self.res_man = ResourceManager(cfg)
+        self.res_man = resource_manager or ResourceManager(cfg)
+        self.history = HistoryLogger(cfg['workspace'], self._history_error)
         if 'workspace_init_only' in cfg and cfg['workspace_init_only']:
+            self.res_man.close()
+            self._status_callback(None)
             return
 
         # persistent cross-video memory
@@ -130,6 +131,7 @@ class MainController():
         self.global_memory = GlobalMemoryStore(global_mem_dir)
 
         # initializing the network(s) — after ResourceManager so image_dir is available
+        self._status_callback('Loading segmentation backends...')
         self.initialize_networks()
         self.processor = self._propagation
         self.gui = GUI(self, self.cfg)
@@ -148,9 +150,10 @@ class MainController():
         self.length: int = self.res_man.length
         self.interaction: Interaction = None
         self.interaction_type: str = 'Click'
-        self.curr_ti: int = 0
+        self.curr_ti: int = min(start_frame, self.length - 1)
         self.curr_object: int = 1
         self.propagating: bool = False
+        self._propagation_running = False
         self.propagate_direction: Literal['forward', 'backward', 'none'] = 'none'
         self.last_ex = self.last_ey = 0
 
@@ -246,10 +249,12 @@ class MainController():
             # The first frame may be queued before the QOpenGLWidget has a
             # valid context. Re-render once the event loop processes show/GL init.
             from PySide6.QtCore import QTimer
-            QTimer.singleShot(0, self.show_current_frame)
+            self._single_shot(0, self.show_current_frame)
         self._refresh_global_memory_list()
         self._update_mask_slot_buttons()
         self.gui.text('Initialized.')
+        self.history.log('source_opened', frame=self.curr_ti)
+        self._status_callback(None)
         self.initialized = True
 
         # preload progress polling
@@ -268,6 +273,224 @@ class MainController():
         self.update_config()
         self._maybe_schedule_startup_automation()
 
+    def _single_shot(self, delay_ms, callback):
+        from PySide6.QtCore import QTimer
+        token = self._session_token
+        QTimer.singleShot(delay_ms, lambda: callback() if
+                          token is self._session_token and not self._closed else None)
+
+    def _history_error(self, message):
+        if hasattr(self, 'gui'):
+            self.gui.text(message)
+
+    def _enforce_manual_locks(self):
+        base = self._manual_base
+        if base is None or not self.locked_classes or base[0] != self.curr_ti:
+            return
+        corrected = protect_locked_pixels(base[1], self.curr_mask, self.locked_classes)
+        changed = corrected != self.curr_mask
+        self.curr_mask = corrected
+        if changed.any() and self.curr_prob is not None:
+            # Preserve soft probabilities elsewhere; protected pixels must agree
+            # with the accepted hard mask before the next interaction/commit.
+            where = torch.from_numpy(changed).to(self.device)
+            accepted = index_numpy_to_one_hot_torch(corrected, self.num_objects + 1).to(self.device)
+            self.curr_prob[:, where] = accepted[:, where]
+        if self.interacted_prob is not None and changed.any():
+            self.interacted_prob = self.curr_prob
+
+    def set_class_locked(self, obj_id, locked):
+        if self.propagating:
+            return
+        self.reset_this_interaction()
+        self.polygon_points = []
+        self._brush_end()
+        if locked:
+            self.locked_classes.add(obj_id)
+        else:
+            self.locked_classes.discard(obj_id)
+        self.history.log('class_lock', object=obj_id, locked=locked)
+
+    def set_all_classes_locked(self, locked):
+        if self.propagating:
+            return
+        for checkbox in self.gui.class_lock_boxes:
+            checkbox.setChecked(locked)
+
+    def _release_session(self):
+        self._startup_auto_pending = False
+        for name in ('_preload_timer',):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                timer.stop()
+        if hasattr(self, 'gui'):
+            for name in ('timer', 'timer_x4', 'gpu_timer'):
+                getattr(self.gui, name).stop()
+        self.res_man.close()
+        close_backend = getattr(getattr(self, '_propagation', None), 'close', None)
+        if callable(close_backend):
+            close_backend()
+        for name in ('processor', '_propagation', 'click_ctrl', '_auto_seg', 'torch_rt',
+                     'interaction', 'interacted_prob', 'curr_prob', 'curr_image_torch'):
+            setattr(self, name, None)
+        if hasattr(self, '_undo_stack'):
+            self._undo_stack.clear()
+        self._propagation_preview_state = None
+        import gc
+        gc.collect()
+        if self.device == 'cuda':
+            torch.cuda.empty_cache()
+
+    def close(self):
+        if self._closed:
+            return
+        if getattr(self, '_propagation_running', False):
+            self.propagating = False
+            return False
+        if getattr(self, 'propagating', False):
+            self.propagating = False
+        if getattr(self, '_brush_drawing', False):
+            self._brush_end()
+        if getattr(self, 'curr_frame_dirty', False):
+            self.save_current_mask()
+        try:
+            self.res_man.flush()
+        except OSError as error:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self.gui, 'Unable to save annotations', str(error))
+            return False
+        self._closed = True
+        self.initialized = False
+        self.history.log('source_closed', frame=getattr(self, 'curr_ti', 0))
+        self._release_session()
+
+    def on_load_new_source(self):
+        if self.propagating or self._propagation_running:
+            return
+        from gui.source_dialog import prompt_for_source
+        source = prompt_for_source()
+        if source is not None:
+            self.switch_source(source)
+
+    def switch_source(self, source):
+        """Validate first, then rebuild all source-specific state via the backend factory."""
+        if self.propagating or self._propagation_running or not source:
+            return False
+        from copy import deepcopy
+        from PySide6.QtWidgets import QMessageBox
+        cfg = deepcopy(self.cfg)
+        with open_dict(cfg):
+            cfg['workspace'] = source.get('workspace')
+            cfg['images'] = source.get('images')
+            cfg['video'] = source.get('video')
+            cfg['auto_propagate_forward'] = False
+        candidate = None
+        try:
+            candidate = ResourceManager(cfg)
+            # Validate every frame before releasing a working backend. Mixed
+            # resolutions cannot share fixed-resolution runtime/GL state.
+            for ti in range(len(candidate)):
+                if candidate.get_image(ti).shape[:2] != (candidate.h, candidate.w):
+                    raise ValueError('All frames in a source must have the same dimensions.')
+        except Exception as error:
+            if candidate is not None:
+                candidate.close()
+            QMessageBox.warning(self.gui, 'Unable to load source', str(error))
+            return False
+
+        old_cfg, old_frame, old_gui = deepcopy(self.cfg), self.curr_ti, self.gui
+        with open_dict(old_cfg):
+            old_cfg['auto_propagate_forward'] = False
+        old_slot = self._current_mask_slot
+        settings = self._session_settings()
+        self._brush_end()
+        if self.curr_frame_dirty:
+            self.save_current_mask()
+        try:
+            self.res_man.flush()
+        except OSError as error:
+            candidate.close()
+            QMessageBox.warning(self.gui, 'Unable to save annotations', str(error))
+            return False
+        # A candidate for the same workspace may have cached masks before the
+        # current session's pending edits reached disk. Refresh after draining.
+        candidate.wait_for_preload()
+        with candidate.get_mask.lock:
+            candidate.get_mask.cache.clear()
+        self.history.log('source_switch', destination=cfg['workspace'], frame=old_frame)
+        self._release_session()
+        old_gui._replacing = True
+        old_gui.hide()
+        try:
+            self.__init__(cfg, resource_manager=candidate)
+        except Exception as error:
+            candidate.close()
+            # Drop any partially initialized model before reopening the source.
+            self._release_session()
+            failed_gui = getattr(self, 'gui', None)
+            if failed_gui is not old_gui:
+                failed_gui._replacing = True
+                failed_gui.hide()
+                failed_gui.deleteLater()
+            self.__init__(old_cfg, start_frame=old_frame)
+            if old_slot is not None:
+                self.res_man.switch_mask_dir(old_slot)
+                self._current_mask_slot = old_slot
+                self.load_current_image_mask()
+                self._update_mask_slot_buttons()
+            self._restore_session_settings(settings)
+            QMessageBox.warning(self.gui, 'Source switch failed',
+                                f'{error}\nPrevious source reopened at frame {old_frame}. '
+                                'Inference memory was reset.')
+            old_gui.deleteLater()
+            return False
+        self._restore_session_settings(settings)
+        old_gui.deleteLater()
+        return True
+
+    def _session_settings(self):
+        return dict(vis_mode=self.vis_mode, save_visualization_mode=self.save_visualization_mode,
+                    output_fps=self.output_fps, output_bitrate=self.output_bitrate,
+                    display_skip=self.gui.display_skip_slider.value(),
+                    global_power=self.global_power_weight,
+                    class_weights=self.class_power_weights.clone(),
+                    power_mode=self.class_power_mode,
+                    fill_gaps=self.fill_gaps, crf_enabled=self.crf_enabled,
+                    save_soft_mask=self.save_soft_mask, brush_size=self.brush_size,
+                    inject_every=self.gui.perm_inject_every.value(),
+                    sensitivity=self.gui.change_sensitivity.value())
+
+    def _restore_session_settings(self, settings):
+        self.gui.display_skip_slider.setValue(settings['display_skip'])
+        self.gui.perm_inject_every.setValue(settings['inject_every'])
+        self.gui.change_sensitivity.setValue(settings['sensitivity'])
+        self.brush_size = settings['brush_size']
+        self.gui.combo.setCurrentText(settings['vis_mode'])
+        self.save_visualization_mode = settings['save_visualization_mode']
+        self.output_fps = settings['output_fps']
+        self.output_bitrate = settings['output_bitrate']
+        # Sliders are blocked so restoring preferences does not edit annotations.
+        pairs = [(self.gui.global_power_slider, round(settings['global_power'] * 100))]
+        pairs += [(slider, round(float(weight) * 100)) for slider, weight in
+                  zip(self.gui._class_power_sliders, settings['class_weights'][1:])]
+        for slider, value in pairs:
+            slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(False)
+        self.gui.global_power_label.setText(f"{settings['global_power']:.2f}")
+        for label, weight in zip(self.gui._class_power_labels, settings['class_weights'][1:]):
+            label.setText(f'{float(weight):.2f}')
+        self.class_power_weights = settings['class_weights']
+        self.global_power_weight = settings['global_power']
+        self.class_power_mode = settings['power_mode']
+        radio = (self.gui.power_mode_multiply if self.class_power_mode == 'multiply'
+                 else self.gui.power_mode_exponent)
+        radio.setChecked(True)
+        self.gui.fill_gaps_checkbox.setChecked(settings['fill_gaps'])
+        self.gui.crf_checkbox.setChecked(settings['crf_enabled'])
+        self.gui.save_soft_mask_checkbox.setChecked(settings['save_soft_mask'])
+        self.show_current_frame()
+
     def _maybe_schedule_startup_automation(self) -> None:
         if not self.cfg.get('auto_propagate_forward', False):
             return
@@ -284,10 +507,10 @@ class MainController():
         from PySide6.QtCore import QTimer
 
         self._startup_auto_scheduled = True
-        QTimer.singleShot(750, self._auto_start_forward_propagation)
+        self._single_shot(750, self._auto_start_forward_propagation)
 
     def _auto_start_forward_propagation(self) -> None:
-        if not self.initialized or self.propagating:
+        if not self.initialized or self.propagating or not self._startup_auto_pending:
             return
 
         self._startup_auto_pending = False
@@ -304,7 +527,7 @@ class MainController():
             self.gui.text(f'Preload complete: {self.res_man.length} frames cached ({gb:.1f} GB)')
             self._try_schedule_startup_automation()
             from PySide6.QtCore import QTimer
-            QTimer.singleShot(3000, lambda: self.gui.progressbar.setValue(0))
+            self._single_shot(3000, lambda: self.gui.progressbar.setValue(0))
 
     def _upload_propagation_frame(self, frame_tensor: torch.Tensor) -> torch.Tensor:
         if frame_tensor.device.type == 'cuda':
@@ -471,6 +694,7 @@ class MainController():
             self._compose_brush_cursor(self.last_ex, self.last_ey)
             self.update_canvas()
 
+    @manual_edit(targeted=True)
     def _brush_stamp(self, x: int, y: int, erase: bool = False):
         stamp = np.zeros((self.h, self.w), dtype=np.uint8)
         cv2.circle(stamp, (int(x), int(y)), self.brush_size, 1, -1)
@@ -478,6 +702,7 @@ class MainController():
             self.curr_mask[stamp > 0] = 0
         else:
             self.curr_mask[stamp > 0] = self.curr_object
+        self.curr_frame_dirty = True
 
     def _brush_begin(self, x: int, y: int, erase: bool = False):
         self._snapshot_mask()
@@ -498,6 +723,7 @@ class MainController():
         if not self._brush_drawing:
             return
         self._brush_drawing = False
+        self.curr_frame_dirty = False
         self.curr_prob = index_numpy_to_one_hot_torch(
             self.curr_mask, self.num_objects + 1
         ).to(self.device)
@@ -517,6 +743,7 @@ class MainController():
         cv2.circle(self.vis_image, (int(x), int(y)), self.brush_size,
                    color, thickness=1, lineType=cv2.LINE_AA)
 
+    @manual_edit()
     def click_fn(self, action: Literal['left', 'right', 'middle', 'pick'], x: int, y: int):
         if self.propagating:
             return
@@ -527,6 +754,13 @@ class MainController():
                 self.hit_number_key(obj_id)
             elif obj_id == 0:
                 self.gui.text('No object at this position.')
+            return
+
+        target = self.curr_object
+        if action == 'right' and not self.in_brush_mode and not self.in_polygon_mode:
+            target = int(self.curr_mask[int(y), int(x)]) or target
+        if action != 'middle' and target in self.locked_classes:
+            self.gui.text(f'Class {target} is locked for manual editing.')
             return
 
         if not hasattr(self, 'in_polygon_mode'):
@@ -653,7 +887,7 @@ class MainController():
             if loaded_mask is None:
                 self.curr_mask.fill(0)
             else:
-                self.curr_mask = loaded_mask.copy()
+                self.curr_mask = loaded_mask.copy().copy()
             # try to load saved soft probabilities; fall back to None (→ one-hot later)
             soft = self.res_man.load_soft_mask(self.curr_ti, self.num_objects)
             if soft is not None:
@@ -670,6 +904,7 @@ class MainController():
                 self.device, non_blocking=True)
 
     def compose_current_im(self):
+        self._enforce_manual_locks()
         # Only materialize full probabilities on CPU for soft-mask visualization.
         prob_np = None
         if self.vis_mode == 'soft' and self.curr_prob is not None:
@@ -765,6 +1000,7 @@ class MainController():
         return False
 
     def show_current_frame(self, fast: bool = False, invalid_soft_mask: bool = False):
+        self._enforce_manual_locks()
         # Re-compute overlay and show the image
         if fast:
             self.update_current_image_fast(invalid_soft_mask)
@@ -786,6 +1022,10 @@ class MainController():
                 self.res_man.save_visualization(self.curr_ti, self.vis_mode, self.vis_image)
             self.update_canvas()
 
+        if self.gui._gl_canvas_active:
+            from gui.numbered_overlay import number_layer
+            layer = number_layer(self.curr_mask) if self.vis_mode == 'overlay+numbers' else None
+            self.gui.main_canvas.set_number_layer(layer)
         self.gui.update_slider(self.curr_ti)
         self.gui.frame_name.setText(self.res_man.names[self.curr_ti] + '.jpg')
         if not self.propagating:
@@ -812,37 +1052,55 @@ class MainController():
         self._undo_stack.append((self.curr_ti, self.curr_mask.copy(), prob))
 
     def on_undo(self):
-        if self.propagating or not self._undo_stack:
+        if self.propagating or self._propagation_running:
+            return
+        if self.in_polygon_mode and self.polygon_points:
+            self.polygon_points.pop()
+            self.compose_polygon_overlay()
+            self.update_canvas()
+            self.history.log('polygon_undo', frame=self.curr_ti)
+            return
+        if not self._undo_stack:
             return
         ti, mask, prob = self._undo_stack.pop()
-        self.curr_ti = ti
-        self.curr_mask = mask
-        self.curr_prob = prob.to(self.device) if prob is not None else None
+        if ti != self.curr_ti:
+            if self.curr_frame_dirty:
+                self.save_current_mask()
+            self.curr_ti = ti
+            self.load_current_image_mask()
+        previous = self.curr_mask.copy()
+        self.curr_mask = protect_locked_pixels(previous, mask, self.locked_classes)
+        if np.array_equal(self.curr_mask, mask):
+            self.curr_prob = prob.to(self.device) if prob is not None else None
+        else:
+            self.curr_prob = index_numpy_to_one_hot_torch(
+                self.curr_mask, self.num_objects + 1).to(self.device)
         self.save_current_mask()
         self.reset_this_interaction()
         self.show_current_frame()
         self.gui.update_slider(self.curr_ti)
+        self.history.log('undo', frame=ti)
         self.gui.text('Undo.')
 
     def save_current_mask(self):
+        self._enforce_manual_locks()
         # save mask to hard disk
         self.res_man.save_mask(self.curr_ti, self.curr_mask)
 
     def on_slider_update(self):
-        # if we are propagating, the on_run function will take care of everything
-        # don't do duplicate work here
-        self.curr_ti = self.gui.tl_slider.value()
-        if not self.propagating:
-            # with self.vis_cond:
-            #     self.vis_cond.notify()
-            if self.curr_frame_dirty:
-                self.save_current_mask()
-            self.curr_frame_dirty = False
-
-            self.reset_this_interaction()
+        if self.propagating:
             self.curr_ti = self.gui.tl_slider.value()
-            self.load_current_image_mask()
-            self.show_current_frame()
+            return
+        requested_ti = self.gui.tl_slider.value()
+        if self._brush_drawing:
+            self._brush_end()
+        if self.curr_frame_dirty:
+            self.save_current_mask()
+        self.curr_frame_dirty = False
+        self.reset_this_interaction()
+        self.curr_ti = requested_ti
+        self.load_current_image_mask()
+        self.show_current_frame()
 
     def on_forward_propagation(self):
         if self.propagating:
@@ -871,7 +1129,10 @@ class MainController():
         self.gui.text(f'Propagation stopped at t={self.curr_ti}.')
         self.gui.pause_propagation()
 
+    @propagation_session
     def on_propagate(self):
+        self._propagation_running = True
+        self.history.log('on_propagate', frame=self.curr_ti)
         # start to propagate
         with autocast(self.device, enabled=(self.amp and self.device == 'cuda')):
             prop_prof = self.propagation_profiler
@@ -1066,6 +1327,8 @@ class MainController():
                 self.gui.text('Auto-paused propagation.')
                 QApplication.beep()
 
+        self._propagation_running = False
+
     def on_propagate_forward_one(self, steps=1):
         if self.propagating or self.curr_ti >= self.T - 1:
             return
@@ -1076,6 +1339,7 @@ class MainController():
             return
         self._propagate_n_frames('backward', steps)
 
+    @propagation_session
     def _propagate_n_frames(self, direction, n=1):
         with autocast(self.device, enabled=(self.amp and self.device == 'cuda')):
             self.convert_current_image_mask_torch()
@@ -1132,6 +1396,7 @@ class MainController():
         self.propagating = False
 
     def on_commit(self):
+        self.history.log('on_commit', frame=self.curr_ti)
         if self.interacted_prob is None:
             # get mask from disk
             self.load_current_image_mask()
@@ -1249,6 +1514,7 @@ class MainController():
     def on_bitrate_dial_change(self):
         self.output_bitrate = self.gui.bitrate_dial.value()
 
+    @manual_edit()
     def update_interacted_mask(self):
         self._snapshot_mask()
         self.curr_prob = self.interacted_prob
@@ -1263,26 +1529,33 @@ class MainController():
         if self.click_ctrl is not None:
             self.click_ctrl.unanchor()
 
+    @manual_edit()
     def on_reset_mask(self):
         self._snapshot_mask()
         self.curr_mask.fill(0)
         if self.curr_prob is not None:
             self.curr_prob.fill_(0)
+        self.curr_prob = index_numpy_to_one_hot_torch(
+            self.curr_mask, self.num_objects + 1).to(self.device)
         self.curr_frame_dirty = True
         self.save_current_mask()
         self.reset_this_interaction()
         self.show_current_frame()
 
+    @manual_edit(targeted=True)
     def on_reset_object(self):
         self._snapshot_mask()
         self.curr_mask[self.curr_mask == self.curr_object] = 0
         if self.curr_prob is not None:
             self.curr_prob[self.curr_object] = 0
+        self.curr_prob = index_numpy_to_one_hot_torch(
+            self.curr_mask, self.num_objects + 1).to(self.device)
         self.curr_frame_dirty = True
         self.save_current_mask()
         self.reset_this_interaction()
         self.show_current_frame()
 
+    @manual_edit(targeted=True)
     def on_remove_object_all_frames(self):
         """Remove the current object's segmentation from current frame to end of video."""
         if self.propagating:
@@ -1300,6 +1573,7 @@ class MainController():
         if reply != QMessageBox.StandardButton.Yes:
             return
 
+        self.res_man.flush()
         obj_id = self.curr_object
         self.gui.text(f'Removing object {obj_id} from frame {self.curr_ti} to end...')
         self.gui.process_events()
@@ -1638,6 +1912,7 @@ class MainController():
         self.update_memory_gauges()
         self.gui.text('Long-term memory cleared.')
 
+    @manual_edit()
     def on_import_mask(self):
         file_name = self.gui.open_file('Mask')
         if len(file_name) == 0:
@@ -1680,6 +1955,7 @@ class MainController():
         except FileNotFoundError:
             self.gui.text(f'{file_name} not found.')
 
+    @manual_edit()
     def on_auto_segment(self):
         """Run SurgNetXL auto-segmentation on the current frame."""
         if self.propagating:
@@ -1719,6 +1995,7 @@ class MainController():
         self.show_current_frame()
         self.gui.text(f'Auto-segmented frame {self.curr_ti}.')
 
+    @manual_edit(targeted=True)
     def on_text_prompt(self, text: str):
         """Segment the current frame using a text prompt (SAM 3 VG pipeline)."""
         if self.propagating:
@@ -1980,6 +2257,12 @@ class MainController():
         """Switch to a specific mask slot (None = primary 'masks')."""
         if self.propagating or slot == self._current_mask_slot:
             return
+        if self.curr_frame_dirty:
+            self.save_current_mask()
+        self.res_man.flush()
+        self._undo_stack.clear()
+        self.reset_this_interaction()
+        self.history.log('mask_version', slot=slot, frame=self.curr_ti)
         self._previous_mask_slot = self._current_mask_slot
         self.res_man.switch_mask_dir(slot)
         self._current_mask_slot = slot
@@ -2021,7 +2304,20 @@ class MainController():
 
         self.gui.text(f'Clearing masks from frame {self.curr_ti} to end...')
         self.gui.process_events()
-        deleted = self.res_man.delete_masks_from_frame(self.curr_ti)
+        self.res_man.flush()
+        if self.locked_classes:
+            deleted = 0
+            for ti in range(self.curr_ti, self.T):
+                previous = self.res_man.get_mask(ti)
+                if previous is not None:
+                    mask = protect_locked_pixels(previous, np.zeros_like(previous),
+                                                 self.locked_classes)
+                    self.res_man.save_mask(ti, mask)
+                    deleted += 1
+        else:
+            deleted = self.res_man.delete_masks_from_frame(self.curr_ti)
+        self.history.log('clear_masks_to_end', frame=self.curr_ti,
+                         locked=sorted(self.locked_classes))
         # Reload current frame
         self.load_current_image_mask()
         self.show_current_frame()
@@ -2056,6 +2352,7 @@ class MainController():
                 prob, self._effective_weights(), self.class_power_mode)
         return torch_mask_to_numpy_uint8(self.processor.output_prob_to_mask(prob))
 
+    @manual_edit()
     def on_global_power_changed(self, value: float):
         """Called by GUI when the global soft mask power slider changes."""
         self.global_power_weight = value
@@ -2067,6 +2364,7 @@ class MainController():
             self.save_current_mask()
             self.show_current_frame()
 
+    @manual_edit(targeted=True)
     def on_class_power_changed(self, obj_id: int, value: float):
         """Called by GUI when a per-class power slider changes."""
         self.class_power_weights[obj_id] = value
@@ -2078,6 +2376,7 @@ class MainController():
             self.save_current_mask()
             self.show_current_frame()
 
+    @manual_edit()
     def on_class_power_mode_changed(self):
         """Called by GUI when multiply/exponent radio changes."""
         self.class_power_mode = self.gui.get_class_power_mode()
@@ -2088,6 +2387,7 @@ class MainController():
             self.save_current_mask()
             self.show_current_frame()
 
+    @manual_edit()
     def on_class_power_reset(self):
         """Reset all class power weights (including global) to 1.0."""
         self.class_power_weights.fill_(1.0)
@@ -2115,6 +2415,7 @@ class MainController():
         state = 'ON' if self.crf_enabled else 'OFF'
         self.gui.text(f'CRF refine: {state}')
 
+    @manual_edit()
     def on_apply_crf_current_frame(self):
         if not _crf_available():
             self.gui.text('CRF unavailable — install pydensecrf2')

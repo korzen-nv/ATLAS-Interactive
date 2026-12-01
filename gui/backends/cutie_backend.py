@@ -43,7 +43,8 @@ class CutieBackend:
 
     def _to_canonical_prob(self, output_prob: torch.Tensor) -> torch.Tensor:
         num_classes = self._cfg['num_objects'] + 1
-        if output_prob.shape[0] == num_classes:
+        if output_prob.shape[0] == num_classes and all(
+                tmp_id == obj.id for tmp_id, obj in self._core.object_manager.tmp_id_to_obj.items()):
             return output_prob
 
         height, width = output_prob.shape[-2:]

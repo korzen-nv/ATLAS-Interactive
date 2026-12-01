@@ -5,7 +5,7 @@ import collections
 import logging
 from dataclasses import dataclass
 from queue import Queue, Empty
-from threading import Thread, Lock
+from threading import Thread, Lock, Event
 from omegaconf import DictConfig, open_dict
 from typing import Dict, Optional, Tuple, Literal, Union
 import cv2
@@ -66,11 +66,48 @@ class SaveItem:
     type: Literal['mask', 'visualization', 'soft_mask']
     data: Union[Image.Image, np.ndarray]
     name: str = None  # only used for soft_mask
+    sequence: int = 0
+
+
+def resolve_workspace(cfg: DictConfig) -> None:
+    """Fill in cfg['workspace'] in place if it hasn't been set explicitly.
+
+    If the selected images folder already looks like a prepared workspace
+    (i.e. it has its own 'images' subfolder, and possibly a 'masks'
+    subfolder), that folder is used directly as the workspace instead of
+    copying its contents into workspace_root. This lets users reopen a
+    folder of images/masks that lives outside workspace_root and keep
+    saving masks back into it in place.
+    """
+    if cfg['workspace'] is not None:
+        return
+
+    images = cfg['images']
+    video = cfg['video']
+    with open_dict(cfg):
+        if images is not None and path.isdir(path.join(images, 'images')):
+            cfg['workspace'] = images
+        elif images is not None:
+            cfg['workspace'] = path.join(cfg['workspace_root'], path.basename(path.normpath(images)))
+        elif video is not None:
+            cfg['workspace'] = path.join(cfg['workspace_root'], path.basename(path.normpath(video)))
+        else:
+            raise NotImplementedError('Either images, video, or workspace has to be specified')
 
 
 class ResourceManager:
 
     def __init__(self, cfg: DictConfig):
+        self._closed = False
+        self._preload_stop = Event()
+        self._preload_threads = []
+        self._preload_waiter = None
+        self._save_errors = {}
+        self._write_lock = Lock()
+        self._write_sequence = 0
+        self._written_sequence = {}
+        resolve_workspace(cfg)
+
         # determine inputs
         images = cfg['images']
         video = cfg['video']
@@ -78,20 +115,7 @@ class ResourceManager:
         self.max_size = cfg['max_overall_size']
         self.palette = custom_palette
 
-        # create temporary workspace if not specified
-        if self.workspace is None:
-            if images is not None:
-                basename = path.basename(images)
-            elif video is not None:
-                basename = path.basename(video) #[:-4]
-            else:
-                raise NotImplementedError('Either images, video, or workspace has to be specified')
-
-            self.workspace = path.join('./workspace', basename)
-
         print(f'Workspace is in: {self.workspace}')
-        with open_dict(cfg):
-            cfg['workspace'] = self.workspace
 
         # determine the location of input images
         need_decoding = False
@@ -141,8 +165,21 @@ class ResourceManager:
             self._copy_resize_frames(images)
 
         # read all frame names
-        self.names = sorted(os.listdir(self.image_dir))
-        self.names = [f[:-4] for f in self.names]  # remove extensions
+        self.frame_files = {}
+        for filename in sorted(os.listdir(self.image_dir)):
+            full = path.join(self.image_dir, filename)
+            if not path.isfile(full):
+                continue
+            try:
+                with Image.open(full) as image:
+                    image.verify()
+            except (OSError, ValueError, SyntaxError):
+                continue
+            stem = path.splitext(filename)[0]
+            if stem in self.frame_files:
+                raise ValueError(f'Duplicate frame name: {stem}')
+            self.frame_files[stem] = filename
+        self.names = sorted(self.frame_files)
         self.length = len(self.names)
 
         assert self.length > 0, f'No images found! Check {self.workspace}/images. Remove folder if necessary.'
@@ -176,7 +213,7 @@ class ResourceManager:
         for ti in range(self.length):
             work_queue.put(ti)
 
-        threads = []
+        threads = self._preload_threads
         for _ in range(num_workers):
             t = Thread(target=self._preload_worker, args=(work_queue,), daemon=True)
             t.start()
@@ -190,11 +227,12 @@ class ResourceManager:
             log.info('Preload complete: %d images + %d masks cached (%.1f GB)',
                      len(self.get_image), len(self.get_mask), gb)
 
-        Thread(target=_wait_all, daemon=True).start()
+        self._preload_waiter = Thread(target=_wait_all, daemon=True)
+        self._preload_waiter.start()
 
     def _preload_worker(self, work_queue: Queue):
         """Load images + masks from the work queue until empty."""
-        while True:
+        while not self._preload_stop.is_set():
             try:
                 ti = work_queue.get_nowait()
             except Empty:
@@ -235,12 +273,35 @@ class ResourceManager:
         mask_bytes = self.height * self.width
         return (len(self.get_image) * img_bytes + len(self.get_mask) * mask_bytes) / (1024**3)
 
-    def __del__(self):
-        for _ in range(self.num_save_threads):
-            self.save_queue.put(None)
-        self.save_queue.join()
-        for t in self.save_threads:
-            t.join()
+    def flush(self):
+        if hasattr(self, 'save_queue'):
+            self.save_queue.join()
+        if self._save_errors:
+            raise OSError('Mask/visualization writes failed: ' +
+                          '; '.join(self._save_errors.values()))
+
+    def wait_for_preload(self):
+        for thread in self._preload_threads:
+            thread.join()
+        if self._preload_waiter is not None:
+            self._preload_waiter.join()
+
+    def close(self):
+        """Stop preload work, drain writes, and join workers. Safe after partial setup."""
+        if getattr(self, '_closed', True):
+            return
+        self._closed = True
+        self._preload_stop.set()
+        self.wait_for_preload()
+        if hasattr(self, 'save_queue'):
+            self.save_queue.join()
+            for _ in self.save_threads:
+                self.save_queue.put(None)
+            self.save_queue.join()
+            for thread in self.save_threads:
+                thread.join()
+        if self._save_errors:
+            log.error('Save failures during shutdown: %s', self._save_errors)
 
     def save_thread(self, queue: Queue):
         while True:
@@ -248,32 +309,46 @@ class ResourceManager:
             if args is None:
                 queue.task_done()
                 break
-            if args.type == 'mask':
-                # PIL image
-                args.data.save(path.join(self.mask_dir, args.name + '.png'))
-            elif args.type.startswith('visualization'):
-                # numpy array, save with cv2
-                vis_mode = args.type.split('_')[-1]
-                os.makedirs(path.join(self.visualization_dir, vis_mode), exist_ok=True)
-                if vis_mode == 'rgba':
-                    data = cv2.cvtColor(args.data, cv2.COLOR_RGBA2BGRA).copy()
-                    cv2.imwrite(path.join(self.visualization_dir, vis_mode, args.name + '.png'),
-                                data)
-                else:
-                    data = cv2.cvtColor(args.data, cv2.COLOR_RGB2BGR)
-                    cv2.imwrite(path.join(self.visualization_dir, vis_mode, args.name + '.jpg'),
-                                data)
-            elif args.type == 'soft_mask':
-                # numpy array, save each channel with cv2
-                num_channels = args.data.shape[0]
-                # first channel is background -- ignore
-                for i in range(1, num_channels):
-                    data = args.data[i]
-                    data = (data * 255).astype(np.uint8)
-                    cv2.imwrite(path.join(self.soft_mask_dir, f'{i}', args.name + '.png'), data)
+            try:
+                with self._write_lock:
+                    key = (args.type, args.name)
+                    if args.sequence < self._written_sequence.get(key, -1):
+                        continue
+                    self._write_item(args)
+                    self._written_sequence[key] = args.sequence
+                    self._save_errors.pop(key, None)
+            except Exception as error:
+                self._save_errors[key] = str(error)
+                log.exception('Saving %s failed', args.name)
+            finally:
+                queue.task_done()
+
+    def _write_item(self, args):
+        if args.type == 'mask':
+            # PIL image
+            args.data.save(path.join(self.mask_dir, args.name + '.png'))
+        elif args.type.startswith('visualization'):
+            # numpy array, save with cv2
+            vis_mode = args.type.split('_')[-1]
+            os.makedirs(path.join(self.visualization_dir, vis_mode), exist_ok=True)
+            if vis_mode == 'rgba':
+                data = cv2.cvtColor(args.data, cv2.COLOR_RGBA2BGRA).copy()
+                cv2.imwrite(path.join(self.visualization_dir, vis_mode, args.name + '.png'),
+                            data)
             else:
-                raise NotImplementedError
-            queue.task_done()
+                data = cv2.cvtColor(args.data, cv2.COLOR_RGB2BGR)
+                cv2.imwrite(path.join(self.visualization_dir, vis_mode, args.name + '.jpg'),
+                            data)
+        elif args.type == 'soft_mask':
+            # numpy array, save each channel with cv2
+            num_channels = args.data.shape[0]
+            # first channel is background -- ignore
+            for i in range(1, num_channels):
+                data = args.data[i]
+                data = (data * 255).astype(np.uint8)
+                cv2.imwrite(path.join(self.soft_mask_dir, f'{i}', args.name + '.png'), data)
+        else:
+            raise NotImplementedError
 
     def _extract_frames(self, video: str):
         cap = cv2.VideoCapture(video)
@@ -292,17 +367,25 @@ class ResourceManager:
                 cv2.imwrite(path.join(self.image_dir, f'{frame_index:07d}.jpg'), frame)
                 frame_index += 1
                 bar.update()
+        cap.release()
         print('Done!')
 
     def _copy_resize_frames(self, images: str):
         image_list = os.listdir(images)
         print(f'Copying/resizing frames into {self.image_dir}...')
         for image_name in tqdm(image_list):
+            src = path.join(images, image_name)
+            if path.isdir(src):
+                # e.g. a sibling 'masks' folder living next to the images
+                continue
+            frame = cv2.imread(src)
+            if frame is None:
+                log.info('Skipping unreadable image: %s', src)
+                continue
             if self.max_size < 0:
                 # just copy
-                shutil.copy2(path.join(images, image_name), self.image_dir)
+                shutil.copy2(src, self.image_dir)
             else:
-                frame = cv2.imread(path.join(images, image_name))
                 h, w = frame.shape[:2]
                 if self.max_size > 0 and min(h, w) > self.max_size:
                     new_w = (w * self.max_size // min(w, h))
@@ -312,9 +395,13 @@ class ResourceManager:
         print('Done!')
 
     def add_to_queue_with_warning(self, item: SaveItem):
+        if self._closed:
+            raise RuntimeError('Resource manager is closed')
         if self.save_queue.full():
             print(
                 'The save queue is full! You need more threads or faster IO. Program might pause.')
+        self._write_sequence += 1
+        item.sequence = self._write_sequence
         self.save_queue.put(item)
 
     def save_mask(self, ti: int, mask: np.ndarray):
@@ -328,7 +415,7 @@ class ResourceManager:
         self.get_mask.put((ti,), mask.copy())
 
         # Queue background disk write (unchanged)
-        pil_mask = Image.fromarray(mask)
+        pil_mask = Image.fromarray(mask.copy())
         pil_mask.putpalette(self.palette)
         self.add_to_queue_with_warning(SaveItem('mask', pil_mask, self.names[ti]))
 
@@ -372,25 +459,9 @@ class ResourceManager:
         return prob
 
     def _get_image_unbuffered(self, ti: int):
-        # returns H*W*3 uint8 array
         assert 0 <= ti < self.length
-
-        image = Image.open(path.join(self.image_dir, self.names[ti] + '.jpg')).convert('RGB') # Change to PNG if needed
-        image = np.array(image)
-        return image
-    
-    def _get_image_unbuffered(self, ti: int):
-        # returns H*W*3 uint8 array
-        assert 0 <= ti < self.length
-
-        base_path = os.path.join(self.image_dir, self.names[ti])
-        for ext in ['.jpg', '.png']:
-            img_path = base_path + ext
-            if os.path.exists(img_path):
-                image = Image.open(img_path).convert('RGB')
-                return np.array(image)
-
-        raise FileNotFoundError(f"No image found for {base_path} with supported extensions (.jpg, .png)")
+        with Image.open(path.join(self.image_dir, self.frame_files[self.names[ti]])) as image:
+            return np.array(image.convert('RGB'))
 
     def _get_mask_unbuffered(self, ti: int):
         # returns H*W uint8 array
@@ -500,8 +571,9 @@ class ResourceManager:
             new_dir = path.join(self.workspace, f'masks_{slot}')
         if not path.exists(new_dir):
             raise FileNotFoundError(new_dir)
-        # Wait for any pending saves before switching
-        self.save_queue.join()
+        # Complete reads from the previous slot before clearing its cache.
+        self.wait_for_preload()
+        self.flush()
         self.mask_dir = new_dir
         # Invalidate entire mask cache so frames are re-read from the new dir
         with self.get_mask.lock:
@@ -509,6 +581,7 @@ class ResourceManager:
 
     def delete_masks_from_frame(self, start_ti: int):
         """Delete mask files on disk from start_ti to end. Returns count deleted."""
+        self.flush()
         deleted = 0
         for ti in range(start_ti, self.length):
             mask_path = path.join(self.mask_dir, self.names[ti] + '.png')

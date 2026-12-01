@@ -1,5 +1,6 @@
 run_*.sh
 log/
+logs/
 saves
 saves/
 weights/
@@ -149,3 +150,8 @@ dmypy.json
 # Models
 .pt
 .pth
+
+# VSCode
+.vscode/
+# Disposable integration fixtures, model runs and raw evidence
+/.validation/

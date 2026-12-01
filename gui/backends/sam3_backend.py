@@ -189,6 +189,10 @@ class Sam3PropagationBackend:
             )
             log.info("SAM 3 VG state initialised from %s", self._image_dir)
 
+    def close(self):
+        from gui.backends.lifecycle import close_sam_backend
+        close_sam_backend(self)
+
     def _invalidate_generator(self) -> None:
         self._propagation_gen = None
 

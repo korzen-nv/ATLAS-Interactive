@@ -37,3 +37,20 @@ class CutieBackendTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FullPaletteMappingTest(unittest.TestCase):
+    def test_full_channel_count_still_maps_noncanonical_order(self):
+        from types import SimpleNamespace
+        from gui.cutie.inference.object_manager import ObjectManager
+        manager = ObjectManager()
+        manager.add_new_objects([2, 1] + list(range(3, 31)))
+        backend = CutieBackend.__new__(CutieBackend)
+        backend._cfg = {'num_objects': 30}
+        backend._core = SimpleNamespace(object_manager=manager)
+        prob = torch.zeros(31, 2, 2)
+        prob[1, 0, 0] = 1
+        prob[2, 0, 1] = 1
+        canonical = backend._to_canonical_prob(prob)
+        self.assertEqual(int(canonical[:, 0, 0].argmax()), 2)
+        self.assertEqual(int(canonical[:, 0, 1].argmax()), 1)

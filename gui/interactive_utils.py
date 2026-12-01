@@ -6,6 +6,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from gui.cutie.utils.palette import custom_palette
+from gui.numbered_overlay import composite_numbers
 
 
 def image_to_torch(frame: np.ndarray, device: str = 'cuda'):
@@ -71,11 +72,13 @@ grayscale_weights_torch = torch.from_numpy(grayscale_weights).to(device).unsquee
 
 
 def get_visualization(mode: Literal['image', 'mask', 'fade', 'davis', 'light', 'popup', 'layer',
-                                    'rgba', 'soft'],
+                                    'rgba', 'soft', 'overlay+numbers'],
                       image: np.ndarray, mask: np.ndarray, layer: np.ndarray,
                       target_objects: List[int],
                       prob_np: np.ndarray = None,
                       selected_obj: int = 1) -> np.ndarray:
+    if mode == 'overlay+numbers':
+        return composite_numbers(overlay_davis(image, mask), mask)
     if mode == 'image':
         return image
     elif mode == 'mask':
@@ -103,10 +106,14 @@ def get_visualization(mode: Literal['image', 'mask', 'fade', 'davis', 'light', '
 
 
 def get_visualization_torch(mode: Literal['image', 'mask', 'fade', 'davis', 'light', 'popup',
-                                          'layer', 'rgba', 'soft'],
+                                          'layer', 'rgba', 'soft', 'overlay+numbers'],
                             image: torch.Tensor, prob: torch.Tensor,
                             layer: torch.Tensor, target_objects: List[int],
                             selected_obj: int = 1) -> np.ndarray:
+    if mode == 'overlay+numbers':
+        mask = torch_prob_to_numpy_mask(prob)
+        image_np = (image.permute(1, 2, 0) * 255).byte().cpu().numpy()
+        return composite_numbers(overlay_davis(image_np, mask), mask)
     if mode == 'image':
         return (image.permute(1, 2, 0) * 255).byte().cpu().numpy()
     elif mode == 'mask':

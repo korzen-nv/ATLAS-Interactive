@@ -193,6 +193,8 @@ class GUI(QWidget):
         self.setWindowIcon(QIcon('docs/icon.png'))
 
         # set up some buttons
+        self.load_source_button = QPushButton('Load new source...')
+        self.load_source_button.clicked.connect(controller.on_load_new_source)
         self.play_button = QPushButton('Play video')
         self.play_button.clicked.connect(self.on_play_video)
         self.play_x4_button = QPushButton('Play x10')
@@ -325,6 +327,7 @@ class GUI(QWidget):
         self.combo.addItem("popup")
         self.combo.addItem("rgba")
         self.combo.addItem("soft")
+        self.combo.addItem("overlay+numbers")
         self.combo.setCurrentText('davis')
         self.combo.currentTextChanged.connect(controller.set_vis_mode)
 
@@ -467,6 +470,7 @@ class GUI(QWidget):
         interact_botbox.addWidget(QLabel('ID:'))
         interact_botbox.addWidget(self.object_dial)
         interact_botbox.addWidget(QLabel('Visualization mode'))
+        interact_botbox.addWidget(self.load_source_button)
         interact_botbox.addWidget(self.combo)
         interact_botbox.addWidget(self.snapshot_masks_button)
         interact_botbox.addWidget(self._mask_slot_button_container)
@@ -723,6 +727,18 @@ class GUI(QWidget):
         # quit shortcut
         QShortcut(QKeySequence(Qt.Key.Key_Q), self).activated.connect(self.close)
 
+    def closeEvent(self, event):
+        if not getattr(self, '_replacing', False):
+            if self.controller.propagating or self.controller._propagation_running:
+                self.controller.propagating = False
+                event.ignore()
+                QTimer.singleShot(100, self.close)
+                return
+            if self.controller.close() is False:
+                event.ignore()
+                return
+        event.accept()
+
     def set_current_object_id(self, object_id: int):
         self.object_dial.blockSignals(True)
         self.object_dial.setValue(object_id)
@@ -768,6 +784,8 @@ class GUI(QWidget):
         QTimer.singleShot(250, self._verify_gl_canvas_startup)
 
     def _verify_gl_canvas_startup(self):
+        if getattr(self, '_replacing', False):
+            return
         if not self._gl_canvas_active:
             return
         canvas = self.main_canvas
@@ -806,6 +824,7 @@ class GUI(QWidget):
 
     def set_canvas(self, image):
         if self._gl_canvas_active:
+            self.main_canvas.set_number_layer(None)
             self.main_canvas.set_canvas(image)
             return
 
@@ -902,14 +921,20 @@ class GUI(QWidget):
         return x, y
 
     def forward_propagation_start(self):
+        self.load_source_button.setEnabled(False)
+        self.class_power_panel.setEnabled(False)
         self.backward_run_button.setEnabled(False)
         self.forward_run_button.setText('Pause propagation')
 
     def backward_propagation_start(self):
+        self.load_source_button.setEnabled(False)
+        self.class_power_panel.setEnabled(False)
         self.forward_run_button.setEnabled(False)
         self.backward_run_button.setText('Pause propagation')
 
     def pause_propagation(self):
+        self.load_source_button.setEnabled(True)
+        self.class_power_panel.setEnabled(True)
         self.forward_run_button.setEnabled(True)
         self.backward_run_button.setEnabled(True)
         self.clear_all_mem_button.setEnabled(True)
@@ -1018,6 +1043,19 @@ class GUI(QWidget):
         title.setStyleSheet('font-weight: bold;')
         panel_layout.addWidget(title)
 
+        lock_tip = 'Locks prevent manual editing; propagation can update locked classes.'
+        lock_label = QLabel(lock_tip)
+        lock_label.setWordWrap(True)
+        panel_layout.addWidget(lock_label)
+        lock_row = QHBoxLayout()
+        for label, locked in [('Lock all', True), ('Unlock all', False)]:
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, value=locked:
+                                   controller.set_all_classes_locked(value))
+            lock_row.addWidget(button)
+        panel_layout.addLayout(lock_row)
+        self.class_lock_boxes = []
+
         # Mode toggle: Multiply / Exponent
         mode_row = QHBoxLayout()
         self.power_mode_group = QButtonGroup(self)
@@ -1086,11 +1124,19 @@ class GUI(QWidget):
             name = custom_names.get(obj_id, f'Class {obj_id}')
             btn = QPushButton(name)
             btn.setFixedHeight(24)
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             btn.setToolTip(f'Select class {obj_id}: {name}')
             btn.setStyleSheet('text-align: left; padding: 1px 4px; font-size: 10px;')
             btn.clicked.connect(functools.partial(controller.hit_number_key, obj_id))
             self._class_name_buttons.append(btn)
             top_row.addWidget(btn, 1)
+
+            lock_box = QCheckBox('Lock')
+            lock_box.setToolTip(lock_tip)
+            lock_box.toggled.connect(functools.partial(controller.set_class_locked, obj_id))
+            self.class_lock_boxes.append(lock_box)
+            top_row.addWidget(lock_box)
 
             val_label = QLabel('1.00')
             val_label.setFixedWidth(40)
@@ -1166,6 +1212,8 @@ class GUI(QWidget):
             label = 'masks' if slot is None else f'masks_{slot}'
             btn = QPushButton(label)
             btn.setFixedHeight(24)
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             is_active = (slot == active_slot)
             if is_active:
                 btn.setStyleSheet('font-weight: bold; border: 2px solid #4488ff;')

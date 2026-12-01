@@ -35,8 +35,7 @@ def _infer_nonempty_prob_mask_objects(
         if preserved:
             keep = torch.tensor([obj - 1 for obj in preserved], device=mask.device, dtype=torch.long)
             return preserved, mask.index_select(0, keep)
-        objects = list(range(1, mask.shape[0] + 1))
-        return objects, mask
+        return [], mask[:0]
 
     objects = (active_indices + 1).tolist()
     if preserved:
@@ -409,6 +408,12 @@ class InferenceCore:
             objects, mask = _infer_nonempty_prob_mask_objects(
                 mask, preserve_objects=self.object_manager.all_obj_ids)
 
+        if mask is not None and not objects and self.object_manager.num_obj == 0:
+            # A blank seed has no foreground channels to aggregate or memorize.
+            # Keep its original (possibly non-divisible) canvas dimensions.
+            self.curr_ti += 1
+            return image.new_ones((1, *image.shape[-2:]))
+
         # resize input if needed -- currently only used for the GUI
         resize_needed = False
         if self.max_internal_size > 0:
@@ -454,7 +459,7 @@ class InferenceCore:
                         (mask is not None)) and (not end)
         # segment when there is no input mask or when the input mask is incomplete
         need_segment = (mask is None) or (self.object_manager.num_obj > 0
-                                          and not self.object_manager.has_all(objects))
+                                          and not set(self.object_manager.all_obj_ids).issubset(objects))
         update_sensory = ((self.curr_ti - self.last_mem_ti) in self.stagger_ti) and (not end)
 
         # encoding the image

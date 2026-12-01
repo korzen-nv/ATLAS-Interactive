@@ -114,6 +114,9 @@ class _MultiThreadFrameLoader:
         # Fallback: load directly (should not happen).
         return self._load_frame(index)
 
+    def close(self):
+        self._executor.shutdown(wait=True, cancel_futures=True)
+
     def __len__(self) -> int:
         return len(self.images)
 
@@ -214,6 +217,10 @@ class Sam2PropagationBackend:
             finally:
                 _sam2_misc.AsyncVideoFrameLoader = _orig_loader
             log.info(f"SAM 2 state initialised from {self._image_dir}")
+
+    def close(self):
+        from gui.backends.lifecycle import close_sam_backend
+        close_sam_backend(self)
 
     def _invalidate_generator(self) -> None:
         self._propagation_gen = None

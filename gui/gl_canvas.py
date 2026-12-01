@@ -15,9 +15,9 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from PySide6.QtCore import Qt, QSize
-from PySide6.QtWidgets import QSizePolicy
+from PySide6.QtWidgets import QSizePolicy, QLabel
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtGui import QSurfaceFormat
+from PySide6.QtGui import QSurfaceFormat, QImage, QPixmap
 
 try:
     from OpenGL.GL import *  # noqa
@@ -76,6 +76,11 @@ class GLCanvasWidget(QOpenGLWidget):
         self._color_map_np = color_map_np.copy()
 
         # GL resource handles (set in initializeGL)
+        self._number_layer = None
+        self._number_label = QLabel(self)
+        self._number_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._number_label.setStyleSheet('background: transparent;')
+        self._number_label.hide()
         self._program = None
         self._vao = None
         self._vbo = None
@@ -173,6 +178,23 @@ class GLCanvasWidget(QOpenGLWidget):
         disp_y = (h - disp_h) // 2
         self._display_rect = (disp_x, disp_y, disp_w, disp_h)
         self.main_canvas_size = QSize(w, h)
+        self._layout_number_layer()
+
+    def set_number_layer(self, layer):
+        self._number_layer = None if layer is None else QImage(
+            layer.data, layer.shape[1], layer.shape[0], layer.strides[0],
+            QImage.Format.Format_RGBA8888).copy()
+        self._layout_number_layer()
+
+    def _layout_number_layer(self):
+        if self._number_layer is None:
+            self._number_label.hide()
+            return
+        x, y, w, h = self._display_rect
+        self._number_label.setGeometry(x, y, w, h)
+        self._number_label.setPixmap(QPixmap.fromImage(self._number_layer).scaled(w, h))
+        self._number_label.show()
+        self._number_label.raise_()
 
     def paintGL(self):
         if self._program is None:
